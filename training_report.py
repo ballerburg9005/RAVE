@@ -107,15 +107,17 @@ def audio_snapshot(root):
                 if not len(x) or not np.isfinite(x).all() or not np.isfinite(y).all(): continue
                 tag=f"clip-{i+1:02d}"
                 blobs={}
-                # IEEE float WAV preserves sample values, even overs above 1.
+                # Preserve native rate and float samples. Allocate equal space
+                # to all pairs, rather than dropping later pairs at HQ rates.
+                max_frames=(MAX_AUDIO_BYTES//(2*MAX_PAIRS)-256)//8
                 for label,z in (("reference",x),("reconstruction",y)):
-                    buf=io.BytesIO();sf.write(buf,z,sr,format="WAV",subtype="FLOAT")
+                    buf=io.BytesIO();sf.write(buf,z[:max_frames],sr,format="WAV",subtype="FLOAT")
                     blobs[f"{tag}.{label}.wav"]=buf.getvalue()
                 cost=sum(map(len,blobs.values()))
                 if size+cost>MAX_AUDIO_BYTES: break
                 hop={12000:512,24000:1024,48000:2048}[sr]
                 detail=dict(clip=tag,kind=kind,step=step,sample_rate=sr,seconds=len(x)/sr,run=folder.name,
-                            metrics=audio_metrics(x,y,sr),diagnostics=diagnose_pair(x,y,sr,hop))
+                            uploaded_seconds=min(len(x),max_frames)/sr,metrics=audio_metrics(x,y,sr),diagnostics=diagnose_pair(x,y,sr,hop))
                 files.update(blobs);size+=cost;details.append(detail)
             except (OSError,ValueError,RuntimeError) as e:
                 print(f"Skipping incomplete audio pair: {type(e).__name__}",file=sys.stderr)
@@ -141,6 +143,29 @@ def push_tree(remote,branch,files,replace=False):
     if replace: args.append(f"--force-with-lease={branch}:{old}")
     subprocess.run([*args,remote,f"{commit}:{branch}"],check=True)
 
+def corpus_summary(root):
+    """Aggregate precomputed source profiles; never read/upload corpus waveforms."""
+    import statistics
+    from collections import Counter
+    def describe(values):
+        values=sorted(v for v in values if number(v))
+        if not values: return {}
+        return dict(min=values[0],p10=values[round(.1*(len(values)-1))],
+                    median=statistics.median(values),p90=values[round(.9*(len(values)-1))],max=values[-1])
+    result={}
+    for folder in sorted(root.glob("pcm*"))[:8]:
+        m=read_json(folder/"manifest.json")
+        if m.get("kind")!="pcm-v1" or not number(m.get("sample_rate")) or m["sample_rate"]<=0: continue
+        rows=m.get("entries",[]); profiles=[r.get("profile") or {} for r in rows]
+        band_names=sorted({k for p in profiles for k in p.get("band_energy_relative_db",{})})
+        result[folder.name]=dict(sample_rate=m["sample_rate"],recordings=len({r.get("source") for r in rows}),
+            chunks=len(rows),audio_hours=sum(r.get("frames",0) for r in rows)/m["sample_rate"]/3600,
+            source_codecs=dict(Counter(str(r.get("audio",{}).get("codec_name",r.get("audio",{}).get("codec","unknown"))) for r in rows)),
+            metrics={k:describe([p.get(k) for p in profiles]) for k in
+                ("rms_dbfs","peak","clip_fraction","stereo_correlation","level_difference_db","rolloff95_hz","rolloff99_hz")},
+            bands={k:describe([p.get("band_energy_relative_db",{}).get(k) for p in profiles]) for k in band_names})
+    return result
+
 def snapshot(root):
     root=Path(root)
     runs=root/"runs"
@@ -155,7 +180,7 @@ def snapshot(root):
     for folder in sorted(runs.glob("*/report.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:8]:
         q=read_json(folder)
         if "clips" in q: evaluations[folder.parent.name]=numeric_tree(q)
-    return {"schema":2,"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    return {"schema":2,"corpus":corpus_summary(root),"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "code_commit":git("rev-parse","HEAD"),"runs":result}
 
 def publish(remote="origin"):
