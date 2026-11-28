@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from training_report import history, thin
+from training_report import history, thin, audio_snapshot, push_tree
 
 class ReportTests(unittest.TestCase):
     def test_numeric_allowlist(self):
@@ -14,6 +14,23 @@ class ReportTests(unittest.TestCase):
             p.write_text('{"step":1,"loss":0.5,"source":"/home/secret","val":NaN}\n{"step":2,"val":0.4}\n{"step":')
             self.assertEqual(history(p),[{"step":1,"loss":.5},{"step":2,"val":.4}])
         self.assertEqual(thin(list(range(1000)),3),[0,500,999])
+
+    def test_audio_snapshot(self):
+        import numpy as np
+        import soundfile as sf
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            for i in range(3):
+                p=root/"runs"/"demo-samples"/"diverse"/f"clip-{i+1:02d}"
+                p.mkdir(parents=True)
+                x=np.random.default_rng(i).normal(0,.03,(12000,2)).astype(np.float32)
+                sf.write(p/"reference.wav",x,12000,subtype="FLOAT")
+                sf.write(p/"step-2.wav",x,12000,subtype="FLOAT")
+            files,details=audio_snapshot(root)
+            self.assertEqual(len(files),6)
+            self.assertEqual(len(details),3)
+            self.assertTrue(all(d["step"]==2 for d in details))
+            self.assertLess(sum(map(len,files.values())),12*1024*1024)
 
     def test_real_git_push(self):
         script=Path(__file__).resolve().parents[1]/"training_report.py"

@@ -4,6 +4,8 @@ import argparse
 import datetime
 import json
 import math
+import re
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -12,12 +14,15 @@ import sys
 BRANCH = "refs/heads/training-report"
 MAX_RUNS = 24
 MAX_POINTS = 300
+AUDIO_BRANCH = "refs/heads/training-audio"
+MAX_AUDIO_BYTES = 12*1024*1024
+MAX_PAIRS = 3
 SCALARS = {
     "step","recon","kl","val","loss","elapsed_seconds","steps_per_second",
     "peak_vram_gib","spatial_val","discriminator","adversarial","feature_matching",
 }
 PREFIXES = ("train/","validation/","performance/","spatial/","diverse_validation/",
-            "flow_validation/","generated_latents/","reference_latents/","refinement/")
+            "flow_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/")
 
 def git(*args, data=None):
     return subprocess.check_output(["git",*args],input=data).decode().strip()
@@ -53,6 +58,89 @@ def tb_scalars(path):
         print("Training report: TensorBoard read incomplete ("+type(e).__name__+"); exporting checkpoint metrics.",file=sys.stderr)
         return {}
 
+
+def read_json(path):
+    try: return json.loads(path.read_text())
+    except (OSError,ValueError): return {}
+
+def numeric_tree(v):
+    if number(v): return v
+    if isinstance(v,list): return [numeric_tree(x) for x in v]
+    if isinstance(v,dict): return {k:numeric_tree(x) for k,x in v.items() if k not in ("source","file","reference","reconstruction","offset_samples","start_seconds")}
+    return None
+
+def pair_paths(folder):
+    p=read_json(folder/"preview-latest.json")
+    if p.get("clips"):
+        out=[]
+        for c in p["clips"]:
+            ref=(folder/c["reference"]).resolve();rec=(folder/c["reconstruction"]).resolve()
+            if ref.is_relative_to(folder.resolve()) and rec.is_relative_to(folder.resolve()) and ref.is_file() and rec.is_file():
+                out.append((ref,rec,c.get("kind"),p.get("step")))
+        # Prefer fresh excerpts, but also include a fixed comparison.
+        fresh=[v for v in out if v[2]=="rotating"];fixed=[v for v in out if v[2]=="anchors"]
+        return (fresh[:2]+fixed[:1]+fresh[2:]+fixed[1:])[:MAX_PAIRS]
+    # Running jobs on previous versions: use newest complete shared step.
+    groups=sorted((folder/"diverse").glob("clip-*"))
+    steps=[{int(x.stem[5:]) for x in g.glob("step-*.wav") if x.stem[5:].isdigit()} for g in groups if (g/"reference.wav").is_file()]
+    if steps and set.intersection(*steps):
+        step=max(set.intersection(*steps))
+        return [(g/"reference.wav",g/f"step-{step}.wav","legacy",step) for g in groups if (g/"reference.wav").is_file() and (g/f"step-{step}.wav").is_file()][:MAX_PAIRS]
+    return []
+
+def audio_snapshot(root):
+    import numpy as np
+    import soundfile as sf
+    from acoustic_diagnostics import diagnose_pair
+    from evaluation import audio_metrics
+    files={};details=[];size=0
+    folders=sorted((root/"runs").glob("*-samples"),key=lambda p:p.stat().st_mtime,reverse=True)
+    for folder in folders:
+        pairs=pair_paths(folder)
+        if not pairs: continue
+        for i,(ref,rec,kind,step) in enumerate(pairs):
+            try:
+                x,sr=sf.read(ref,frames=20*48000,always_2d=True,dtype="float32")
+                y,rate=sf.read(rec,frames=20*48000,always_2d=True,dtype="float32")
+                if sr!=rate or x.shape!=y.shape or x.shape[1]!=2 or sr not in (12000,24000,48000): continue
+                x=x[:20*sr];y=y[:20*sr]
+                if not len(x) or not np.isfinite(x).all() or not np.isfinite(y).all(): continue
+                tag=f"clip-{i+1:02d}"
+                blobs={}
+                # IEEE float WAV preserves sample values, even overs above 1.
+                for label,z in (("reference",x),("reconstruction",y)):
+                    buf=io.BytesIO();sf.write(buf,z,sr,format="WAV",subtype="FLOAT")
+                    blobs[f"{tag}.{label}.wav"]=buf.getvalue()
+                cost=sum(map(len,blobs.values()))
+                if size+cost>MAX_AUDIO_BYTES: break
+                hop={12000:512,24000:1024,48000:2048}[sr]
+                detail=dict(clip=tag,kind=kind,step=step,sample_rate=sr,seconds=len(x)/sr,run=folder.name,
+                            metrics=audio_metrics(x,y,sr),diagnostics=diagnose_pair(x,y,sr,hop))
+                files.update(blobs);size+=cost;details.append(detail)
+            except (OSError,ValueError,RuntimeError) as e:
+                print(f"Skipping incomplete audio pair: {type(e).__name__}",file=sys.stderr)
+        if details: break
+    return files,details
+
+def push_tree(remote,branch,files,replace=False):
+    entries=[]
+    for name,data in sorted(files.items()):
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+",name): raise ValueError("Invalid export filename")
+        blob=git("hash-object","-w","--stdin",data=data)
+        entries.append(f"100644 blob {blob}\t{name}\n")
+    tree=git("mktree",data="".join(entries).encode())
+    ref=git("ls-remote","--heads",remote,branch)
+    old=ref.split()[0] if ref else ""
+    parent=[]
+    if old:
+        git("fetch","--no-tags","--no-write-fetch-head",remote,branch)
+        if git("rev-parse",f"{old}^{{tree}}")==tree: return
+        if not replace: parent=["-p",old]
+    commit=git("commit-tree",tree,*parent,"-m","Training report snapshot")
+    args=["git","push","--no-verify"]
+    if replace: args.append(f"--force-with-lease={branch}:{old}")
+    subprocess.run([*args,remote,f"{commit}:{branch}"],check=True)
+
 def snapshot(root):
     root=Path(root)
     runs=root/"runs"
@@ -63,7 +151,11 @@ def snapshot(root):
         # Do not include source titles, paths, config text, audio, checkpoints,
         # device serials, user names, or any arbitrary text from training logs.
         result[name]={"history":history(log),"tensorboard":tb_scalars(runs/"tensorboard"/name)}
-    return {"schema":1,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    evaluations={}
+    for folder in sorted(runs.glob("*/report.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:8]:
+        q=read_json(folder)
+        if "clips" in q: evaluations[folder.parent.name]=numeric_tree(q)
+    return {"schema":2,"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "code_commit":git("rev-parse","HEAD"),"runs":result}
 
 def publish(remote="origin"):
@@ -74,23 +166,20 @@ def publish(remote="origin"):
     if not report["runs"]:
         print("Training report: no metrics yet; skipping.",file=sys.stderr)
         return
+    audio_enabled=git("config","--bool","--get","asmr.publicAudio")=="true" if subprocess.run(["git","config","--get","asmr.publicAudio"],capture_output=True).returncode==0 else False
+    if audio_enabled:
+        files,details=audio_snapshot(root)
+        report["audio_analysis"]=details
+        if files:
+            files["analysis.json"]=(json.dumps(details,allow_nan=False,indent=2)+"\n").encode()
+            push_tree(remote,AUDIO_BRANCH,files,replace=True)
+            print(f"Public audio: {len(details)} pairs; {sum(map(len,files.values()))//1024} KiB",flush=True)
     raw=(json.dumps(report,indent=2,allow_nan=False)+"\n").encode()
     if len(raw)>8*1024*1024: raise ValueError("Report exceeds 8 MiB; refusing upload")
-    blob=git("hash-object","-w","--stdin",data=raw)
-    tree=git("mktree",data=f"100644 blob {blob}\treport.json\n".encode())
-    remote_ref=git("ls-remote","--heads",remote,BRANCH)
-    parent=[]
-    if remote_ref:
-        sha=remote_ref.split()[0]
-        git("fetch","--no-tags","--no-write-fetch-head",remote,BRANCH)
-        if git("rev-parse",f"{sha}^{{tree}}")==tree:
-            print("Training report unchanged");return
-        parent=["-p",sha]
-    commit=git("commit-tree",tree,*parent,"-m","Training metrics snapshot")
-    subprocess.run(["git","push","--no-verify",remote,f"{commit}:{BRANCH}"],check=True)
+    push_tree(remote,BRANCH,{"report.json":raw})
     print(f"Training report published: {len(report['runs'])} runs ({len(raw)//1024} KiB)",flush=True)
 
-def install():
+def install(public_audio=False):
     root=Path(git("rev-parse","--show-toplevel"))
     if subprocess.run(["git","config","--get","core.hooksPath"],capture_output=True).returncode==0:
         raise ValueError("Custom core.hooksPath detected; install manually, existing hooks are not modified")
@@ -108,6 +197,7 @@ python3 "$root/training_report.py" --publish
     if hook.exists() and hook.read_text()!=body:
         raise ValueError("Existing pre-push hook; refusing to overwrite. Add python3 training_report.py --publish manually.")
     hook.write_text(body);hook.chmod(0o755)
+    if public_audio: git("config","asmr.publicAudio","true")
     print("Installed pre-push hook. Normal git push now publishes numeric metrics to training-report.")
     print("WARNING: if origin is public, these numeric metrics and run names are public too.")
 
@@ -117,8 +207,10 @@ def main():
     group.add_argument("--install",action="store_true")
     group.add_argument("--publish",action="store_true")
     group.add_argument("--export",type=Path)
+    p.add_argument("--public-audio",action="store_true",help="Explicitly allow public preview excerpts on training-audio branch")
     a=p.parse_args()
-    if a.install: install()
+    if a.public_audio and not a.install: p.error("--public-audio requires --install")
+    if a.install: install(a.public_audio)
     elif a.publish: publish()
     else:
         report=snapshot(Path(git("rev-parse","--show-toplevel")))

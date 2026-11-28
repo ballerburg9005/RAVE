@@ -147,3 +147,11 @@ The additional loss matches 10/40 ms energy envelopes, local interaural level di
 ## Acoustic forensics and rotating previews
 
 Codec and refinement monitoring now uses three fixed held-out anchors plus three new excerpts per checkpoint, 20 seconds each by default. Set --audio-clips, --rotating-clips and --audio-seconds independently; existing weights and training objectives are unchanged. Short recordings fall back to training crop length. Fixed anchors support comparable curves, rotating examples expose failures hidden by a single sample. Reports include bandwise energy/flatness/coherence, short-time stereo trajectories, signed lag, envelope and fine-structure correlation, above-full-scale fractions and codec-hop-locked modulation. The latter is an artifact hypothesis test, not proof of causality. Float WAVs retain original levels; playback systems may clip peaks above 1.0. Reports appear at <run>-samples/preview-latest.json. No new dataset extraction is necessary.
+
+## Public bounded audio diagnostics (opt-in)
+
+```sh
+git pull && python training_report.py --install --public-audio && git push
+```
+
+This explicitly enables sharing up to three stereo reference/reconstruction pairs (maximum 20 seconds each, 12 MiB total WAV bytes) from the latest run, plus detailed numerical acoustic analysis. Only share recordings you have permission to redistribute. Audio goes to the separate public training-audio branch, which replaces its snapshot rather than accumulating Git history; previous objects may remain accessible. Numeric metrics and sanitized evaluation reports remain on training-report. The older diverse/ preview layout is supported during an already-running job. No full corpus, weights, latents, or raw TensorBoard logs are uploaded. Disable audio with `git config asmr.publicAudio false`. The Git hook itself is unchanged and can be reinstalled safely. A Git push is required for each snapshot; no automatic network transmission from training.
