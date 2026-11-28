@@ -41,18 +41,20 @@ class Tests(unittest.TestCase):
         self.assertEqual(scheduled_lr(q,210),scheduled_lr(q,1000))
     def test_hq_full_width(self):
         from hq_codec import HQCodec,HQAudioLoss
-        m=HQCodec()
-        n=((2*m.valid_margin+12000+511)//512)*512
-        x=torch.randn(1,2,n)*.02
-        opt=torch.optim.AdamW(m.parameters(),lr=.0001)
-        y,kl=m(x);loss=HQAudioLoss(m)(x,y)+.005*kl
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(m.parameters(),5,error_if_nonfinite=True)
-        opt.step()
-        count=sum(p.numel() for p in m.parameters())
-        print(f"Full HQ model: {count:,} parameters; crop {n/m.sr:.3f}s; valid margin {m.valid_margin/m.sr:.3f}s; loss {loss.item():.5f}",flush=True)
-        self.assertGreater(count,5000000)
-        self.assertEqual(x.shape,y.shape)
+        for sr in (12000,24000,48000):
+            m=HQCodec(sr=sr,noise_coherence="complex")
+            n=((2*m.valid_margin+sr+m.hop-1)//m.hop)*m.hop
+            x=torch.randn(1,2,n)*.02
+            opt=torch.optim.AdamW(m.parameters(),lr=.0001)
+            y,kl=m(x);loss=HQAudioLoss(m)(x,y)+.005*kl
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(m.parameters(),5,error_if_nonfinite=True)
+            opt.step()
+            count=sum(p.numel() for p in m.parameters())
+            print(f"Full HQ model {sr} Hz: {count:,} parameters; crop {n/m.sr:.3f}s; valid margin {m.valid_margin/m.sr:.3f}s; loss {loss.item():.5f}",flush=True)
+            self.assertGreater(count,5000000)
+            self.assertEqual(x.shape,y.shape)
+            del m,opt,loss,y,x
 
     def test_hq_cli(self):
         def run(*args):
@@ -122,7 +124,7 @@ class Tests(unittest.TestCase):
 
     def test_hq_noise_overlap(self):
         from hq_codec import StereoFilteredNoise
-        m=StereoFilteredNoise(4,12000).eval()
+        m=StereoFilteredNoise(4,12000,coherence="complex").eval()
         x=torch.randn(1,4,256)
         with torch.no_grad():
             a=m(x,offset=0)

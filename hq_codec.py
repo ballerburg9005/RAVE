@@ -39,11 +39,13 @@ class StereoFilteredNoise(nn.Module):
     Evaluation uses a stateless index-based seed so overlapping decode windows
     share the same excitation at identical absolute positions.
     """
-    def __init__(self,width,sr,bands=16):
+    def __init__(self,width,sr,bands=16,coherence="real"):
         super().__init__()
+        if coherence not in ("real","complex"):raise ValueError("Invalid noise coherence")
+        self.coherence=coherence;self.controls=4 if coherence=="complex" else 3
         self.bands=bands;self.h=sr//1500;self.win=2*self.h;self.bins=self.h+1
         self.head=nn.Sequential(conv(width,max(32,width),3,padding=1),
-                                nn.LeakyReLU(.2),nn.Conv1d(max(32,width),3*bands*self.bins,1))
+                                nn.LeakyReLU(.2),nn.Conv1d(max(32,width),self.controls*bands*self.bins,1))
         with torch.no_grad():
             self.head[-1].weight.mul_(.05)
             self.head[-1].bias[:2*bands*self.bins].fill_(-8.)
@@ -67,12 +69,20 @@ class StereoFilteredNoise(nn.Module):
         b,_,t=x.shape
         if t%self.h:raise ValueError("Noise frame geometry mismatch")
         pooled=F.avg_pool1d(F.pad(x,(self.h,self.h),mode="replicate"),self.win,self.h)
-        controls=self.head(pooled).float().reshape(b,3,self.bands,self.bins,-1).permute(0,1,2,4,3)
+        controls=self.head(pooled).float().reshape(b,self.controls,self.bands,self.bins,-1).permute(0,1,2,4,3)
         with torch.autocast(device_type=x.device.type,enabled=False):
             amp=F.softplus(controls[:,:2]).clamp_max(2.)
-            rho=controls[:,2].tanh()*.995
+            if self.coherence=="complex":
+                # Map unconstrained real/imaginary coefficients into the unit
+                # disk; real DC/Nyquist endpoints satisfy Hermitian symmetry.
+                re,im=controls[:,2],controls[:,3]
+                edge=torch.ones(self.bins,device=x.device);edge[[0,-1]]=0
+                im=im*edge
+                scale=.995/torch.sqrt(1+re.square()+im.square())
+                rho=torch.complex(re*scale,im*scale)
+            else:rho=controls[:,2].tanh()*.995
             e=torch.fft.rfft(self.excitation(b,controls.shape[-2],x.device,offset),dim=-1)
-            left=e[:,0];right=rho*left+torch.sqrt(1-rho.square())*e[:,1]
+            left=e[:,0];right=rho.conj()*left+torch.sqrt((1-rho.abs().square()).clamp_min(1e-6))*e[:,1]
             z=torch.fft.irfft(torch.stack([left,right],1)*amp,n=self.win,dim=-1)
             z=z*self.window
             n=z.shape[-2];z=z.reshape(b*2*self.bands,n,self.win).transpose(1,2)
@@ -82,7 +92,7 @@ class StereoFilteredNoise(nn.Module):
             return y.reshape(b,2*self.bands,t+2*self.h)[...,self.h:self.h+t]
 
 class HQDecoder(nn.Module):
-    def __init__(self,width,dim,ratios,dilations,sr,upsample):
+    def __init__(self,width,dim,ratios,dilations,sr,upsample,noise_coherence):
         super().__init__()
         c=width*2**len(ratios)
         net=[conv(dim,c,3,padding=1)]
@@ -92,7 +102,7 @@ class HQDecoder(nn.Module):
             net.extend(DilatedResidual(c,d) for d in ds)
         self.net=nn.Sequential(*net,nn.LeakyReLU(.2))
         self.wave=conv(c,64,7,padding=3)
-        self.noise=StereoFilteredNoise(c,sr)
+        self.noise=StereoFilteredNoise(c,sr,coherence=noise_coherence)
     def forward(self,z,offset=0,noise=True):
         h=self.net(z)
         wave,amp=self.wave(h).float().chunk(2,1)
@@ -100,13 +110,14 @@ class HQDecoder(nn.Module):
         return torch.tanh(clean+(self.noise(h,offset) if noise else 0.))
 
 class HQCodec(nn.Module):
-    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize"):
+    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real"):
         super().__init__()
         if sr not in RATIOS or depth not in (1,2,3) or upsample not in ("resize","transpose"):
             raise ValueError("Unsupported HQ configuration")
         self.sr,self.dim=sr,dim
         self.ratios=RATIOS[sr];self.hop=16*math.prod(self.ratios)
         self.config=dict(sr=sr,width=width,dim=dim,depth=depth,architecture=architecture,upsample=upsample)
+        if noise_coherence!="real":self.config["noise_coherence"]=noise_coherence
         self.pqmf=PQMF()
         ds=[1,3,9][:depth]
         dilation=[ds,ds,ds,ds[:2]]
@@ -120,7 +131,7 @@ class HQCodec(nn.Module):
         with torch.no_grad():head.bias[dim:].fill_(-5.)
         enc.extend([nn.LeakyReLU(.2),weight_norm(head)])
         self.encoder=nn.Sequential(*enc)
-        self.decoder=HQDecoder(width,dim,self.ratios,dilation,sr,upsample)
+        self.decoder=HQDecoder(width,dim,self.ratios,dilation,sr,upsample,noise_coherence)
         # Conservative per-side receptive field estimate, including PQMF
         # filter support and noise conditioning. Used for valid-signal crop.
         radius+=stride

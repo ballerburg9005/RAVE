@@ -64,7 +64,9 @@ def build_loss(ae):
 
 def codec_config(a,sr):
     if a.architecture=="hq":
-        return dict(sr=sr,width=a.width or 48,dim=a.dim or 64,depth=a.depth or 3,architecture="hq",upsample=a.upsample)
+        config=dict(sr=sr,width=a.width or 48,dim=a.dim or 64,depth=a.depth or 3,architecture="hq",upsample=a.upsample)
+        if a.noise_coherence!="real":config["noise_coherence"]=a.noise_coherence
+        return config
     return dict(sr=sr,width=a.width or 16,dim=a.dim or 32,depth=a.depth or 2)
 
 
@@ -1428,6 +1430,7 @@ def main():
     q.add_argument("--rate",type=int,choices=[12000,24000,48000],default=12000)
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
     q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
+    q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
@@ -1466,6 +1469,7 @@ def main():
     q.add_argument("--seconds",type=positive)
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
     q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
+    q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
