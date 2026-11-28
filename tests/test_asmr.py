@@ -10,8 +10,23 @@ from codec import Codec, AudioLoss
 from artifacts import profile, opus_roundtrip
 from unittest.mock import patch
 from progress import Progress, duration
+from monitor import Monitor
 
 class Tests(unittest.TestCase):
+    def test_tensorboard_stereo(self):
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"run.pt"
+            m=Monitor(path)
+            m.scalars(3,**{"train/loss":.5})
+            m.audio("audio/reference",np.zeros((240,2),np.float32),12000,3)
+            m.close()
+            e=EventAccumulator(str(Path(d)/"tensorboard"/"run")).Reload()
+            self.assertEqual(e.Scalars("train/loss")[0].value,.5)
+            import io
+            x,sr=sf.read(io.BytesIO(e.Audio("audio/reference")[0].encoded_audio_string),always_2d=True)
+            self.assertEqual((x.shape,sr),((240,2),12000))
+
     def test_eta(self):
         with patch("progress.time.monotonic",return_value=100):
             p=Progress(200,10000,100,minutes=1,interval=10)

@@ -19,6 +19,7 @@ from torch import nn
 from codec import Codec, AudioLoss
 from artifacts import profile, opus_roundtrip
 from progress import Progress
+from monitor import Monitor
 import torch.nn.functional as F
 
 SR, HOP, DIM = 12000, 512, 32  # preview defaults; manifests/checkpoints set runtime geometry
@@ -366,6 +367,8 @@ def train_codec(a):
     last_save=time.monotonic()
     initial_step=step
     progress=Progress(step,a.steps,start,a.minutes,a.progress_every)
+    monitor=Monitor(a.checkpoint,step,not a.no_tensorboard,a.logdir)
+    monitor.text("run/config",json.dumps(vars(a),default=str,indent=2),step)
     stop,previous=stop_handler()
     while not stop[0] and step<a.steps and time.monotonic()-start<a.minutes*60:
         ae.train()
@@ -381,7 +384,12 @@ def train_codec(a):
         loss.backward()
         nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
         opt.step();step+=1
-        progress.report(step,a.every,last_save)
+        eta=progress.report(step,a.every,last_save)
+        if step==initial_step+1 or step%a.log_every==0 or eta is not None:
+            monitor.scalars(step,**{"train/loss":loss.item(),"train/recon":recon.item(),"train/kl":kl.item(),"train/lr":opt.param_groups[0]["lr"]})
+        if eta is not None:
+            print(f"recon={recon.item():.4f} kl={kl.item():.4f} total={loss.item():.4f}",flush=True)
+            monitor.scalars(step,**{"performance/"+k:v for k,v in eta.items() if k!="step"})
         if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=300:
             ae.eval()
             with torch.no_grad():
@@ -392,10 +400,15 @@ def train_codec(a):
             print(f"step={step} recon={recon.item():.4f} kl={kl.item():.4f} val={val:.4f} steps/s={(step-initial_step)/max(elapsed,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
             checkpoint()
             append_log(a.checkpoint,dict(step=step,recon=recon.item(),kl=kl.item(),val=val,elapsed_seconds=elapsed,steps_per_second=(step-initial_step)/max(elapsed,.001),peak_vram_gib=mem))
-            write_audio(out/"reference.wav",fixed[0].T.cpu().numpy())
-            write_audio(out/f"step-{step}.wav",y[0].T.cpu().numpy())
+            ref=fixed[0].T.cpu().numpy(); rec=y[0].T.cpu().numpy()
+            write_audio(out/"reference.wav",ref)
+            write_audio(out/f"step-{step}.wav",rec)
+            monitor.scalars(step,**{"validation/loss":val,"performance/peak_vram_gib":mem,"validation/reconstruction_peak":float(np.abs(rec).max())})
+            if step==initial_step+1: monitor.audio("audio/reference",ref,SR,step)
+            monitor.audio("audio/reconstruction",rec,SR,step)
             last_save=time.monotonic()
     checkpoint()
+    monitor.close()
     signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
 
@@ -581,6 +594,8 @@ def train(a):
     initial_step=step
     last_save=time.monotonic()
     progress=Progress(step,a.steps,start,a.minutes,a.progress_every)
+    monitor=Monitor(a.checkpoint,step,not a.no_tensorboard,a.logdir)
+    monitor.text("run/config",json.dumps(vars(a),default=str,indent=2),step)
     stop,previous=stop_handler()
     while not stop[0] and step < a.steps and (time.monotonic()-start) < a.minutes*60:
         model.train()
@@ -595,7 +610,12 @@ def train(a):
         nn.utils.clip_grad_norm_(model.parameters(),1.0,error_if_nonfinite=True)
         opt.step()
         step += 1
-        progress.report(step,a.every,last_save)
+        eta=progress.report(step,a.every,last_save)
+        if step==initial_step+1 or step%a.log_every==0 or eta is not None:
+            monitor.scalars(step,**{"train/loss":loss.item(),"train/lr":opt.param_groups[0]["lr"]})
+        if eta is not None:
+            print(f"flow loss={loss.item():.5f}",flush=True)
+            monitor.scalars(step,**{"performance/"+k:v for k,v in eta.items() if k!="step"})
         if step == initial_step+1 or step % a.every == 0 or time.monotonic()-last_save>=300:
             model.eval()
             with torch.no_grad():
@@ -605,12 +625,16 @@ def train(a):
             print(f"step={step} loss={loss.item():.5f} val={v:.5f} elapsed={(time.monotonic()-start)/60:.2f}min steps/s={(step-initial_step)/max(time.monotonic()-start,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
             checkpoint()
             append_log(a.checkpoint,dict(step=step,loss=loss.item(),val=v,elapsed_seconds=time.monotonic()-start,peak_vram_gib=mem))
+            monitor.scalars(step,**{"validation/loss":v,"performance/peak_vram_gib":mem})
             if preview is not None:
                 z=(sample(model,n,a.preview_steps,a.seed+7,a.device)*std+mean).T.cpu().numpy()
                 out=Path(a.checkpoint).parent/(Path(a.checkpoint).stem+"-samples")
-                write_audio(out/f"step-{step}.wav",decode(preview,z))
+                generated=decode(preview,z)
+                write_audio(out/f"step-{step}.wav",generated)
+                monitor.audio("audio/generated",generated,SR,step)
             last_save=time.monotonic()
     checkpoint()
+    monitor.close()
     signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
 
@@ -734,6 +758,9 @@ def main():
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
+    q.add_argument("--log-every",type=integer,default=20,help="TensorBoard training scalar interval in optimizer updates")
+    q.add_argument("--logdir",help="Override default run-specific TensorBoard directory")
+    q.add_argument("--no-tensorboard",action="store_true")
     q.add_argument("--resume",action="store_true")
     q = command("prepare",prepare)
     q.add_argument("input"); q.add_argument("cache")
@@ -754,6 +781,9 @@ def main():
     q.add_argument("--every",type=integer,default=100)
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
+    q.add_argument("--log-every",type=integer,default=20,help="TensorBoard training scalar interval in optimizer updates")
+    q.add_argument("--logdir",help="Override default run-specific TensorBoard directory")
+    q.add_argument("--no-tensorboard",action="store_true")
     q.add_argument("--resume",action="store_true")
     q = command("generate",generate)
     q.add_argument("checkpoint"); q.add_argument("output"); q.add_argument("--codec",required=True)

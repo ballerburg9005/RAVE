@@ -59,3 +59,11 @@ Run doctor before starting a long job. It performs actual forward/backward/optim
 ## Live ETA
 
 Both trainers print progress every 10 seconds (change with --progress-every 5). Estimates use smoothed measured updates per second, show remaining wall-clock budget, time to the absolute step cap, expected final step, and time to next scheduled checkpoint/preview. The finish ETA is the earlier of the time budget and estimated step cap; checkpoint writing may add time. Latent preparation also reports chunk-based progress. These estimates predict computation only, not when a model will sound good. Existing checkpoints remain compatible; restart with the same options and --resume to use the new reporting.
+
+## TensorBoard (enabled by default)
+
+```sh
+pip install tensorboard
+tensorboard --logdir runs/tensorboard --port 6006
+```
+Open http://localhost:6006. Scalars show total/reconstruction/KL or flow loss (every 20 optimizer steps), held-out validation, ETA and GPU memory. Audio shows original stereo reference and reconstructed or generated stereo clips at checkpoint intervals. TensorBoard playback uses clipped 16-bit WAV; original float WAV files are preserved for evaluation. Old metrics and preview WAVs are imported once when resuming a checkpoint without an existing event directory. Existing events past a resumed checkpoint are purged. --log-every changes scalar interval, --logdir overrides the run path, --no-tensorboard disables logging. Terminal ETA messages also show current training loss. Existing jobs must restart to use new code.
