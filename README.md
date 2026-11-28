@@ -132,3 +132,14 @@ git push
 ```
 
 Read the latest snapshot at `training-report:report.json`. To publish without a hook, use `python training_report.py --publish`; to inspect locally first, use `python training_report.py --export report.json`. The hook refuses to overwrite an existing pre-push hook or custom hooksPath. Disable it by removing the installed pre-push hook. If TensorBoard is unavailable to python3, sparse checkpoint metrics still work. Reports retain up to 24 recent runs and 300 samples per scalar. No automatic audio upload; use a private transfer for audio comparisons.
+
+
+## Experimental spatial reconstruction fork
+
+If ordinary training gives exaggerated or wandering stereo, first evaluate the stable base checkpoint on six held-out excerpts. Then optionally fork weights into a new run with a fresh optimizer:
+
+```sh
+python asmr.py train-codec pcm12 runs/codec12-spatial.pt --init-from runs/codec12-b64.pt --batch 64 --spatial-weight .25 --lr .0001 --minutes 15 --every 1000
+```
+
+The additional loss matches 10/40 ms energy envelopes, local interaural level differences, and normalized complex stereo covariance with a reference-dependent floor. It does not claim to recover missing phase detail, nor is it a denoiser. Default spatial weight is zero; old checkpoints resume unchanged. The new fork has its own step counter; the original checkpoint is never overwritten. Spatial validation metrics are recorded even with the baseline objective. Compare the same held-out references, not just a declining optimization loss. Local ILD/RMS/correlation metrics are added to evaluate and TensorBoard. If sound remains unrecognizable, investigate codec capacity, posterior noise and sample rate before training the prior.

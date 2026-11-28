@@ -28,7 +28,23 @@ def audio_metrics(x,y,sr):
         sel=(f>=lo)&((f<=hi) if hi==sr/2 else (f<hi))
         if sel.any():
             bands.append(dict(low_hz=lo,high_hz=hi,reference_db=float(db(p[sel].sum())),reconstruction_db=float(db(q[sel].sum())),difference_db=float(db(q[sel].sum())-db(p[sel].sum()))))
-    return dict(snr_db=float(db(px.mean())-db(e.mean())),
+    # Short-time stereo trajectories: global ILD/correlation can hide
+    # wandering left/right balance. Nonoverlapping 20 ms frames.
+    k=max(1,round(sr*.02))
+    n=len(x)//k
+    local_ild=local_rms=local_corr=0.
+    if n:
+        a=x[:n*k].reshape(n,k,2);b=y[:n*k].reshape(n,k,2)
+        pa=(a*a).mean(1);pb=(b*b).mean(1)
+        active=pa.mean(1)>1e-6
+        if active.any():
+            local_ild=float(np.abs((db(pa[:,0]+1e-6)-db(pa[:,1]+1e-6))-(db(pb[:,0]+1e-6)-db(pb[:,1]+1e-6)))[active].mean())
+            local_rms=float(np.abs(db(pa+1e-6)-db(pb+1e-6))[active].mean())
+            def cc(v):
+                v=v-v.mean(1,keepdims=True)
+                return (v[:,:,0]*v[:,:,1]).mean(1)/np.sqrt(np.maximum((v*v).mean(1).prod(1),1e-12))
+            local_corr=float(np.abs(cc(a)-cc(b))[active].mean())
+    return dict(local_ild_error_db=local_ild,local_rms_error_db=local_rms,local_correlation_error=local_corr,snr_db=float(db(px.mean())-db(e.mean())),
         rms_error_db=float(db(py.mean())-db(px.mean())),
         ild_error_db=float(abs((db(px[0])-db(px[1]))-(db(py[0])-db(py[1])))),
         stereo_correlation_error=abs(corr(x)-corr(y)),spectral_log_error_db=spec,

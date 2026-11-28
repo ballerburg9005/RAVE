@@ -101,3 +101,51 @@ class AudioLoss(nn.Module):
                 spatial=(cs-ct).abs().mean()/(cs.abs().mean().detach()+1e-4)
                 loss=loss+(lin+log+.1*spatial)/len(self.scales)
             return loss
+
+
+class SpatialLoss(nn.Module):
+    """Local stereo covariance and envelope objective. Optional A/B experiment.
+    Match relative phase/coherence, not arbitrary absolute noise phase.
+    """
+    def __init__(self,sr):
+        super().__init__()
+        self.sr=sr
+        self.nfft=256*sr//12000
+        self.register_buffer("window",torch.hann_window(self.nfft))
+
+    def forward(self,x,y):
+        with torch.autocast(device_type=x.device.type,enabled=False):
+            x,y=x.float(),y.float()
+            floor=1e-6
+            env=0.
+            for ms in (10,40):
+                k=min(x.shape[-1],max(2,round(self.sr*ms/1000)))
+                def energy(v): return F.avg_pool1d(v.square(),k,stride=max(1,k//2))
+                p,q=energy(x),energy(y)
+                env=env+.25*(torch.log(p+floor)-torch.log(q+floor)).abs().mean()
+            def spec(v):
+                b,c,n=v.shape
+                z=torch.stft(v.reshape(b*c,n),self.nfft,self.nfft//4,window=self.window,
+                             return_complex=True,pad_mode="constant")
+                return z.reshape(b,c,z.shape[-2],z.shape[-1])/math.sqrt(self.nfft)
+            def smooth(v):
+                shape=v.shape
+                return F.avg_pool1d(v.reshape(-1,1,shape[-1]),5,stride=1,padding=2,
+                                    count_include_pad=False).reshape(shape)
+            def cues(z):
+                power=smooth(z.real.square()+z.imag.square())
+                cross=z[:,0]*z[:,1].conj()
+                cross=torch.complex(smooth(cross.real),smooth(cross.imag))
+                total=power.sum(1)
+                coherence=2*cross/(total+2*floor)
+                ild=torch.log(power[:,0]+floor)-torch.log(power[:,1]+floor)
+                return total,coherence,ild
+            p,cs,ild=cues(spec(x))
+            q,ct,jld=cues(spec(y))
+            weight=(p/(p+2*floor)).detach()
+            def average(v):
+                return ((v*weight).flatten(1).sum(1)/weight.flatten(1).sum(1).clamp_min(1.)).mean()
+            level=.5*average((ild-jld).abs())
+            phase=average((cs-ct).abs())
+            total=.5*env+.25*level+.5*phase
+            return total,dict(envelope=env,ild=level,complex_spatial=phase)

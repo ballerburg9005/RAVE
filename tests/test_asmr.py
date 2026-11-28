@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import soundfile as sf
 from asmr import main, Prior, flow_loss, sample, sample_session, audio_chunks, geometry
-from codec import Codec, AudioLoss
+from codec import Codec, AudioLoss, SpatialLoss
 from artifacts import profile, opus_roundtrip, codec_roundtrip
 from unittest.mock import patch
 from progress import Progress, duration
@@ -17,6 +17,25 @@ from refinement import MultiScaleCritic, refine_update
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_spatial_loss(self):
+        from evaluation import audio_metrics
+        torch.manual_seed(7)
+        l=torch.randn(2,1,4096)*.03
+        x=torch.cat([l,.5*l],1)
+        y=x.flip(1).clone().requires_grad_()
+        f=SpatialLoss(12000)
+        same,terms=f(x,x)
+        self.assertLess(same.item(),1e-6)
+        wrong,terms=f(x,y)
+        self.assertGreater(wrong.item(),.1)
+        wrong.backward();self.assertTrue(torch.isfinite(y.grad).all())
+        inverted=x.clone();inverted[:,1]*=-1
+        self.assertGreater(f(x,inverted)[1]["complex_spatial"].item(),.1)
+        silent=torch.zeros_like(x,requires_grad=True)
+        loss,_=f(x,silent);loss.backward();self.assertTrue(torch.isfinite(silent.grad).all())
+        a=x[0].T.numpy();b=y[0].detach().T.numpy()
+        self.assertGreater(audio_metrics(a,b,12000)["local_ild_error_db"],5)
+
     def test_diverse_previews(self):
         with tempfile.TemporaryDirectory() as d:
             rows=[]
@@ -212,6 +231,11 @@ class Tests(unittest.TestCase):
             run("degrade",pcm,root/"degraded","--bitrates",48)
             run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",1,"--degraded",root/"degraded","--degrade-prob",1,"--device","cpu")
             run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",2,"--resume","--degraded",root/"degraded","--degrade-prob",1,"--device","cpu")
+            fork=root/"spatial.pt"
+            run("train-codec",pcm,fork,"--init-from",c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",1,"--spatial-weight",.25,"--audio-clips",1,"--device","cpu")
+            ck=torch.load(fork,map_location="cpu",weights_only=True)
+            self.assertEqual(ck["init_step"],2);self.assertEqual(ck["step"],1)
+            run("train-codec",pcm,fork,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",2,"--spatial-weight",.25,"--audio-clips",1,"--resume","--device","cpu")
             refined=root/"refined.pt"
             run("refine-codec",pcm,refined,"--codec",c,"--seconds",.35,"--batch",2,"--critic-width",4,"--warmup",0,"--steps",1,"--audio-clips",1,"--audio-seconds",.35,"--device","cpu")
             run("refine-codec",pcm,refined,"--codec",c,"--seconds",.35,"--batch",2,"--critic-width",4,"--warmup",0,"--steps",2,"--audio-clips",1,"--audio-seconds",.35,"--device","cpu","--resume")
