@@ -1,22 +1,38 @@
-# ASMR Generator (experimental)
+# ASMR Generator
 
-Offline self-supervised stereo ASMR generation, trained on local ASMR recordings. No DAW or realtime instrument. The original RAVE source is preserved at [archive/upstream-rave](https://github.com/ballerburg9005/RAVE/tree/archive/upstream-rave).
+Offline stereo ASMR generation from actual recordings. RAVE v2-small-derived waveform VAE and independent long-context flow prior. No general-purpose pretrained models, spectrogram vocoder, real-time interfaces or export stack. Original RAVE preserved on [archive/upstream-rave](https://github.com/ballerburg9005/RAVE/tree/archive/upstream-rave).
 
-## Development policy
+## Install (Linux, RTX 3090)
+```sh
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
+pip install -r requirements.txt
+# Install ffmpeg/ffprobe using your system package manager.
+python asmr.py --help
+```
 
-- First establish a tiny **12 kHz stereo RAVE-derived waveform codec**, trained on real ASMR. Reuse proven RAVE model/loss code where practical, not the realtime/export stack. New weights, not unnecessary architectural novelty.
-- New long-context latent prior (15–60 s), trained on the same corpus. No old RAVE prior.
-- No pretrained SAME-S or other general-purpose pretrained codec route; no spectrogram generation plus neural vocoder.
-- RTX 3090: target a useful complete preview in **4–6 hours total**, not days. Benchmark on the actual GPU before committing the budget. Early audible outputs at 10–30 minutes; stop or resize if throughput or reconstruction is poor. This is a target, not verified performance.
-- Keep a minimally changed RAVE-derived reference and compare one change at a time. Reuse data and latent caches across runs. Do not move to HQ until the preview has demonstrated meaningful progress.
-- Scale to 24/48 kHz for acoustic fidelity, preserving stereo and source bandwidth. A 12 kHz preview cannot establish full-band ASMR efficacy.
+## First 12 kHz experiment
 
-## Current status
+```sh
+python asmr.py ingest ~/ASMR pcm12 --rate 12000 --limit 12
+python asmr.py train-codec pcm12 runs/codec12.pt --minutes 180 --steps 100000
+python asmr.py reconstruct example.webm recon.wav --codec runs/codec12.pt --seconds 30
+python asmr.py prepare pcm12 lat12 --codec runs/codec12.pt
+python asmr.py train lat12 runs/prior12.pt --seconds 60 --minutes 90 --steps 100000
+python asmr.py generate runs/prior12.pt generated.wav --codec runs/codec12.pt --seconds 60
+python asmr.py mark generated.wav 18.5 --score 1
+```
 
-The custom trainable waveform codec and its integrated CLI are pending. The existing asmr.py and tests are a previous SAME-S-based prototype, **not an approved training route**. Do not install or run that codec; retain the independent prior code for adaptation only. No GPU throughput or audio quality claims have been verified.
+Use real stereo files you have permission to process. Preview uses 12 kHz stereo (6 kHz Nyquist). Use separate PCM, latent and checkpoint paths for 24/48 kHz experiments. Ingest caches contiguous 120-second chunks, original channel relationship preserved; FFmpeg handles resampling. The codec saves held-out reference/reconstruction samples in runs/codec12-samples/ at first step and every 500 updates or ten minutes. Inspect those before training the prior. --resume on either training command continues until the total --steps or new --minutes budget; do not change model/corpus geometry. Checkpoints are atomic. Codec and prior validation split by recording using the same seed; keep the seed consistent. Latent cache and prior bind to the exact codec checkpoint file hash; do not overwrite that codec after preparing latents.
 
-See [RESEARCH.md](RESEARCH.md) for research requirements and experiment gates.
+## Exact architecture
+- PQMF: 16 bands per channel, original RAVE polyphase filter implementation; 32 input channels.
+- Encoder: RAVE v2-small-inspired dilated residual units, stride ratios [4,2,2,2], widths 16/32/64/128/256; default latent 32, Gaussian mean/logvar. 512 waveform samples per latent = 23.4375 Hz. Preview crop 16384 samples (1.365 s), 32 latent frames. Decoder mirrors stages with transposed convolutions and amplitude modulation; stereo jointly encoded, no waveform skip connection.
+- 24 kHz ratios [4,4,2,2], 48 kHz [4,4,4,2], maintaining the same latent time rate. Change --width 48 --depth 3 for a closer v2-small-scale network, after preview works.
+- Reconstruction: waveform relative L1, multiresolution linear/log STFT with band weighting, stereo cross-spectrum and mid/side views. Mild KL warm-up. No GAN or noise branch yet; HQ parity is unproven.
+- Prior: patches of four adjacent latent frames, 128-wide four-layer transformer, four heads, rectified flow velocity loss, full context attention. 60s = 1408 frames / 352 tokens; train with contiguous latent windows, global training-only per-dimension normalization, Euler sampling from noise. 32 denoising steps default. Exact sample duration can be trimmed.
+- Generated float WAV, latent NPY and JSON metadata; feedback JSONL marks. No feedback model yet.
+- Time budgets are targets, not measured GPU performance. CPU smoke tests use tiny synthetic stereo data; they cannot establish reconstruction or ASMR quality.
 
-## Provenance
-
-Originally forked from https://github.com/acids-ircam/RAVE. Prior implementation examined at https://github.com/ballerburg9005/RAVE-Latent-Diffusion. Original CC BY-NC 4.0 LICENSE preserved.
+See [RESEARCH.md](RESEARCH.md). Original RAVE CC BY-NC 4.0 LICENSE retained. PQMF is extracted RAVE code; codec blocks are adapted offline versions of v2 architecture, not identical to original trained models.

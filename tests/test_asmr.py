@@ -1,72 +1,60 @@
 import json
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-
 import numpy as np
 import torch
+import soundfile as sf
+from asmr import main, Prior, flow_loss, sample
+from codec import Codec, AudioLoss
+from unittest.mock import patch
 
-from asmr import DIM, HOP, SR, Prior, Windows, frames, flow_loss, sample, split_entries, stats
-
-
-class CoreTests(unittest.TestCase):
-    def test_time_and_split(self):
-        self.assertEqual(frames(60), 646)
-        rows = [dict(source=str(i), frames=700) for i in range(4) for _ in range(2)]
-        tr, va = split_entries(rows, frames(60), 42)
-        self.assertTrue(tr and va)
-        self.assertFalse({r["source"] for r in tr} & {r["source"] for r in va})
-
-    def test_cache_stats_and_window(self):
-        with tempfile.TemporaryDirectory() as d:
-            x = np.arange(DIM*32,dtype=np.float32).reshape(DIM,32)
-            np.save(Path(d)/"a.npy",x)
-            rows = [dict(file="a.npy",frames=32)]
-            m,s = stats(d,rows)
-            np.testing.assert_allclose(m.numpy(),x.mean(axis=1))
-            np.testing.assert_allclose(s.numpy(),x.std(axis=1),rtol=1e-5)
-            w = Windows(d,rows,8,0).batch(2)
-            self.assertEqual(w.shape,(2,8,DIM))
-            self.assertTrue(torch.all(w[:,1:]-w[:,:-1]==1))
-
-    def test_prior_and_sampler(self):
-        torch.manual_seed(1)
-        model = Prior(32,1)
-        opt = torch.optim.AdamW(model.parameters())
-        x = torch.randn(2,16,DIM)
-        loss = flow_loss(model,x)
+class Tests(unittest.TestCase):
+    def test_codec(self):
+        m=Codec(width=4,dim=8,depth=1)
+        x=torch.randn(2,2,4096)*.1
+        z=m.encode(x)
+        self.assertEqual(z.shape,(2,8,8))
+        y,k=m(x)
+        self.assertEqual(y.shape,x.shape)
+        loss=AudioLoss(12000)(x,y)+.0001*k
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
-        self.assertTrue(all(p.grad is not None for p in model.parameters()))
-        opt.step()
-        model.eval()
-        a = sample(model,16,2,7,"cpu")
-        b = sample(model,16,2,7,"cpu")
-        self.assertEqual(a.shape,(16,DIM))
-        self.assertTrue(torch.isfinite(a).all())
-        torch.testing.assert_close(a,b)
-
-    def test_cli_train_and_resume(self):
+        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters()))
+        q=m.pqmf.inverse(m.pqmf(x))
+        self.assertEqual(q.shape,x.shape)
+        err=(q[...,512:-512]-x[...,512:-512]).square().mean()/x[...,512:-512].square().mean()
+        self.assertLess(err.item(),.03)
+    def test_prior(self):
+        m=Prior(32,1,8,4)
+        x=torch.randn(2,16,8)
+        loss=flow_loss(m,x);loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        y=sample(m.eval(),16,2,1,"cpu")
+        self.assertEqual(y.shape,(16,8))
+        self.assertTrue(torch.isfinite(y).all())
+    def test_full_cli(self):
+        def run(*args):
+            with patch("sys.argv",["asmr.py",*map(str,args)]): main()
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            rows = []
+            root=Path(d);source=root/"source";source.mkdir()
             for i in range(3):
-                name = f"{i}.npy"
-                np.save(root/name, np.random.default_rng(i).normal(size=(DIM,32)).astype(np.float16))
-                rows.append(dict(file=name,source=str(i),frames=32))
-            (root/"manifest.json").write_text(json.dumps(dict(codec="same-s",sample_rate=SR,hop=HOP,dim=DIM,entries=rows)))
-            ck = root/"test.pt"
-            cli = Path(__file__).resolve().parents[1]/"asmr.py"
-            cmd = [sys.executable,str(cli),"train",str(root),str(ck),
-                   "--device","cpu","--seconds","1","--width","32","--layers","1",
-                   "--batch","2","--minutes","1","--every","1"]
-            subprocess.run(cmd+["--steps","1"],check=True,timeout=60)
-            self.assertEqual(torch.load(ck,weights_only=True)["step"],1)
-            subprocess.run(cmd+["--steps","2","--resume"],check=True,timeout=60)
-            self.assertEqual(torch.load(ck,weights_only=True)["step"],2)
+                rng=np.random.default_rng(i)
+                sf.write(source/f"{i}.wav",rng.normal(0,.03,(24000,2)),12000,subtype="FLOAT")
+            pcm=root/"pcm";lat=root/"lat";c=root/"codec.pt";p=root/"prior.pt"
+            run("ingest",source,pcm)
+            run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",1,"--device","cpu")
+            run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",2,"--resume","--device","cpu")
+            run("reconstruct",source/"0.wav",root/"recon.wav","--codec",c,"--seconds",1,"--device","cpu")
+            run("prepare",pcm,lat,"--codec",c,"--min-seconds",1,"--device","cpu")
+            run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",2,"--steps",1,"--device","cpu")
+            run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",2,"--steps",2,"--resume","--device","cpu")
+            run("generate",p,root/"out.wav","--codec",c,"--steps",2,"--device","cpu")
+            audio,sr=sf.read(root/"out.wav")
+            self.assertEqual(sr,12000)
+            self.assertEqual(audio.shape,(24*512,2))
+            self.assertTrue(np.isfinite(audio).all())
+            run("mark",root/"out.wav",.5)
+            self.assertTrue((root/"out.feedback.jsonl").exists())
 
-
-if __name__ == "__main__":
-    unittest.main()
+if __name__=="__main__": unittest.main()
