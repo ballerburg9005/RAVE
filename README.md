@@ -207,3 +207,10 @@ python asmr.py train-codec pcm12 runs/hq12.pt --architecture hq --batch 8 --minu
 ```
 
 This is a fresh architecture, not a compatible continuation of the old codec. The noise branch is a stochastic waveform component, not a spectrogram vocoder; evaluation uses deterministic absolute-position excitation. HQ is an engineering design, not yet a demonstrated quality result. Choose 24/48 kHz by ingesting original files at native target rate and training new weights. See the RAVE paper https://arxiv.org/abs/2111.05011 and upsampling study https://arxiv.org/abs/2010.14356 .
+
+### HQ adversarial phase
+
+```sh
+python asmr.py refine-codec pcm12 runs/hq12-refined.pt --codec runs/hq12.pt --batch 4 --minutes 30 --every 500
+```
+HQ selects eleven joint-stereo critics: 3 waveform scales, periods 2/3/5/7/11, and 3 complex-STFT scales. The encoder remains frozen. Relative feature matching (HQ default weight 5), hinge GAN, balanced reconstruction and a critic-only warmup (default 500 steps) train the decoder including its learned filtered noise. After warmup critics update every 2 generator steps by default. Valid center crop applies to critic inputs and reconstruction objective. Separate checkpoints preserve phase 1. This is a native waveform generator; spectral critics do not synthesize audio. Adversarial refinement is not guaranteed to improve real ASMR until measured. Legacy refinement remains unchanged by default.

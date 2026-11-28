@@ -35,6 +35,24 @@ class Tests(unittest.TestCase):
                 self.assertFalse(torch.equal(y,m.decode(z,noise=False)))
             a,b=augment_stereo(x,x)
             self.assertTrue(torch.equal(a,b))
+    def test_hq_critics(self):
+        from hq_codec import HQCodec,HQAudioLoss
+        from refinement import HQCritic,refine_update
+        m=HQCodec(width=4,dim=8,depth=1).eval().requires_grad_(False)
+        m.decoder.requires_grad_(True)
+        d=HQCritic(4,12000)
+        x=torch.randn(1,2,4096)*.03
+        self.assertEqual(len(d(x)),11)
+        old={k:v.clone() for k,v in m.encoder.state_dict().items()}
+        g=torch.optim.AdamW(m.decoder.parameters(),lr=.0001)
+        o=torch.optim.AdamW(d.parameters(),lr=.0001)
+        loss=HQAudioLoss(m)
+        q=refine_update(m,d,x,g,o,loss,.1,1.)
+        self.assertTrue(np.isfinite(list(q.values())).all())
+        q=refine_update(m,d,x,g,o,loss,.1,1.,True,False)
+        self.assertNotIn("discriminator",q)
+        self.assertTrue(all(torch.equal(v,m.encoder.state_dict()[k]) for k,v in old.items()))
+
     def test_hq_noise_overlap(self):
         from hq_codec import StereoFilteredNoise
         m=StereoFilteredNoise(4,12000).eval()
