@@ -20,7 +20,7 @@ PREVIEW_SECONDS = (3,6,12)
 MAX_PAIRS = 3
 SCALARS = {
     "step","recon","kl","val","loss","elapsed_seconds","steps_per_second",
-    "peak_vram_gib","spatial_val","discriminator","adversarial","feature_matching",
+    "peak_vram_gib","spatial_val","discriminator","adversarial","feature_matching","lr",
 }
 PREFIXES = ("train/","validation/","performance/","spatial/","diverse_validation/",
             "flow_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/","audit/","fixed_panel_validation/")
@@ -179,6 +179,10 @@ def snapshot(root):
         # Do not include source titles, paths, config text, audio, checkpoints,
         # device serials, user names, or any arbitrary text from training logs.
         result[name]={"history":history(log),"tensorboard":tb_scalars(runs/"tensorboard"/name)}
+    cohorts={}
+    for folder in sorted(runs.glob("*-samples"),key=lambda p:p.stat().st_mtime,reverse=True)[:MAX_RUNS]:
+        q=read_json(folder/"cohort-latest.json")
+        if q:cohorts[folder.name]=numeric_tree(q)
     audits={}
     for folder in sorted(runs.glob("*-samples"),key=lambda p:p.stat().st_mtime,reverse=True)[:MAX_RUNS]:
         q=read_json(folder/"audit-latest.json")
@@ -187,7 +191,7 @@ def snapshot(root):
     for folder in sorted(runs.glob("*/report.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:8]:
         q=read_json(folder)
         if "clips" in q: evaluations[folder.parent.name]=numeric_tree(q)
-    return {"schema":3,"codec_audits":audits,"corpus":corpus_summary(root),"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    return {"schema":4,"validation_cohorts":cohorts,"codec_audits":audits,"corpus":corpus_summary(root),"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "code_commit":git("rev-parse","HEAD"),"runs":result}
 
 def publish(remote="origin"):

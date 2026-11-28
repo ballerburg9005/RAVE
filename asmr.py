@@ -10,6 +10,8 @@ import shutil
 import sys
 import signal
 import platform
+import os
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -622,6 +624,34 @@ def training_active(a,step,start,stop):
     return not stop[0] and (a.steps is None or step<a.steps) and (a.minutes is None or time.monotonic()-start<a.minutes*60)
 
 
+def retain_checkpoint(source,target):
+    """Preserve an immutable inode of the atomically replaced checkpoint.
+    Hard links avoid rewriting gigabytes; fallback to an atomic copy."""
+    source,target=Path(source),Path(target)
+    tmp=target.with_suffix(target.suffix+".tmp")
+    if tmp.exists():tmp.unlink()
+    try:os.link(source,tmp)
+    except OSError:shutil.copyfile(source,tmp)
+    tmp.replace(target)
+
+
+@torch.no_grad()
+def hq_validation_cohort(ae,lossfn,spatialfn,clips,weight):
+    """Independent source-balanced, fixed validation cohort. Evaluate clips
+    separately to avoid memory pressure and preserve per-recording evidence."""
+    ae.eval()
+    result=[]
+    for audio,meta in clips:
+        x=torch.from_numpy(audio[None]).to(next(ae.parameters()).device)
+        y=ae.decode(ae.encode(x))
+        recon=float(lossfn(x,y))
+        sp,terms=spatialfn(lossfn.crop(x),lossfn.crop(y))
+        result.append(dict(reconstruction=recon,spatial=float(sp),objective=recon+weight*float(sp),
+            envelope=float(terms["envelope"]),ild=float(terms["ild"]),complex_spatial=float(terms["complex_spatial"])))
+    if not result:raise ValueError("Empty HQ validation cohort")
+    return dict(clips=result,mean={k:float(np.mean([v[k] for v in result])) for k in result[0]})
+
+
 def train_codec(a):
     check_checkpoint(a)
     start=time.monotonic()
@@ -645,6 +675,15 @@ def train_codec(a):
         if dm["source_cache"]!=fingerprint: raise ValueError("Degraded cache does not match PCM cache")
     train_set=Windows(a.cache,tr,n,a.seed+1)
     val_set=Windows(a.cache,va,n,a.seed+2)
+    hq=isinstance(ae,HQCodec)
+    cohort=choose_clips(a.cache,va,n,len(holdout)*2,a.seed+991) if hq else []
+    best_path=Path(a.checkpoint).with_name(Path(a.checkpoint).stem+".best.pt")
+    best_info=best_path.with_suffix(".json")
+    best_score=float("inf")
+    if a.resume and best_info.exists() and best_path.exists():
+        saved=json.loads(best_info.read_text())
+        if saved.get("cache")==fingerprint and saved.get("config")==config and saved.get("crop")==n and saved.get("seed")==a.seed and saved.get("spatial_weight")==a.spatial_weight:
+            best_score=float(saved["objective"])
     # Preserve the original validation curve for resumed runs; add a separate
     # diverse, long-clip monitor instead of silently changing its definition.
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
@@ -728,7 +767,7 @@ def train_codec(a):
         if eta is not None:
             print(f"recon={recon.item():.4f} kl={kl.item():.4f} total={loss.item():.4f}",flush=True)
             monitor.scalars(step,**{"performance/"+k:v for k,v in eta.items() if k!="step"})
-        if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=300:
+        if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=300 or not training_active(a,step,start,stop):
             ae.eval()
             with torch.no_grad():
                 mu,logvar=ae.distribution(fixed)
@@ -743,7 +782,20 @@ def train_codec(a):
             print(f"spatial validation: envelope={vterms['envelope'].item():.4f} ILD={vterms['ild'].item():.4f} relative phase/coherence={vterms['complex_spatial'].item():.4f}",flush=True)
             monitor.scalars(step,**{"spatial/validation_"+k:v.item() for k,v in vterms.items()})
             monitor.scalars(step,**{"validation/posterior_std":posterior_std,"validation/latent_temporal_std":latent_std})
+            cohort_report=hq_validation_cohort(ae,lossfn,spatialfn,cohort,a.spatial_weight) if hq else None
             checkpoint()
+            if cohort_report is not None:
+                avg=cohort_report["mean"]
+                atomic_json(out/"cohort-latest.json",dict(step=step,sample_rate=SR,**cohort_report))
+                monitor.scalars(step,**{"validation/cohort_"+k:v for k,v in avg.items()})
+                print(f"Held-out cohort ({len(cohort)} clips): objective={avg['objective']:.5f}",flush=True)
+                if avg["objective"]<best_score:
+                    best_score=avg["objective"]
+                    retain_checkpoint(a.checkpoint,best_path)
+                    atomic_json(best_info,dict(step=step,objective=best_score,cache=fingerprint,config=config,crop=n,seed=a.seed,spatial_weight=a.spatial_weight))
+                    print(f"Saved best held-out checkpoint {best_path}",flush=True)
+            if a.keep_every and step%a.keep_every==0:
+                retain_checkpoint(a.checkpoint,Path(a.checkpoint).with_name(Path(a.checkpoint).stem+f".step-{step}.pt"))
             append_log(a.checkpoint,dict(step=step,lr=opt.param_groups[0]["lr"],spatial_val=vsp.item(),recon=recon.item(),kl=kl.item(),val=val,elapsed_seconds=elapsed,steps_per_second=(step-initial_step)/max(elapsed,.001),peak_vram_gib=mem))
             ref=fixed[0].T.cpu().numpy(); rec=y[0].T.cpu().numpy()
             monitor.scalars(step,**{"validation/loss":val,"performance/peak_vram_gib":mem,"validation/reconstruction_peak":float(np.abs(rec).max())})
@@ -911,7 +963,7 @@ def refine_codec(a):
                 monitor.scalars(step,**{"refinement/"+k:v for k,v in stats.items()})
             if eta is not None:
                 print(" ".join(f"{k}={v:.4f}" for k,v in stats.items()),flush=True)
-            if step==initial+1 or step%a.every==0 or time.monotonic()-last_save>=300:
+            if step==initial+1 or step%a.every==0 or time.monotonic()-last_save>=300 or not training_active(a,step,start,stop):
                 ae.eval()
                 with torch.no_grad():
                     y=ae.decode(ae.encode(fixed))
@@ -1024,6 +1076,18 @@ class Windows:
         self.cache, self.rows, self.n = Path(cache), rows, n
         self.rng = random.Random(seed)
         self.weights = [r["frames"] - n + 1 for r in rows]
+        self.maps=OrderedDict()
+
+    def open_array(self,path):
+        # Memory-map cache is bounded; resident pages remain managed by the OS.
+        # All crops are copied before another map can be evicted.
+        if path in self.maps:
+            self.maps.move_to_end(path)
+            return self.maps[path]
+        arr=np.load(path,mmap_mode="r")
+        self.maps[path]=arr
+        if len(self.maps)>64:self.maps.popitem(last=False)
+        return arr
 
     def batch(self, b):
         return self.paired_batch(b,None,0)[0]
@@ -1031,16 +1095,18 @@ class Windows:
     def paired_batch(self,b,degraded,prob):
         xs,ys = [],[]
         for row in self.rng.choices(self.rows, weights=self.weights, k=b):
-            x = np.load(self.cache/row["file"], mmap_mode="r")
+            x = self.open_array(self.cache/row["file"])
             start = self.rng.randrange(x.shape[1]-self.n+1)
             target=np.array(x[:,start:start+self.n].T,dtype=np.float32)
             xs.append(target)
-            if degraded and self.rng.random()<prob:
-                corrupt=np.load(Path(degraded)/row["file"],mmap_mode="r")
-                if corrupt.shape!=x.shape: raise ValueError("Misaligned degradation cache")
-                ys.append(np.array(corrupt[:,start:start+self.n].T,dtype=np.float32))
-            else: ys.append(target)
-        return torch.from_numpy(np.stack(xs)),torch.from_numpy(np.stack(ys))
+            if degraded:
+                if self.rng.random()<prob:
+                    corrupt=self.open_array(Path(degraded)/row["file"])
+                    if corrupt.shape!=x.shape: raise ValueError("Misaligned degradation cache")
+                    ys.append(np.array(corrupt[:,start:start+self.n].T,dtype=np.float32))
+                else:ys.append(target)
+        target=torch.from_numpy(np.stack(xs))
+        return target,torch.from_numpy(np.stack(ys)) if degraded else target
 
 
 def embedding(t, width):
@@ -1199,7 +1265,7 @@ def train(a):
         if eta is not None:
             print(f"flow loss={loss.item():.5f}",flush=True)
             monitor.scalars(step,**{"performance/"+k:v for k,v in eta.items() if k!="step"})
-        if step == initial_step+1 or step % a.every == 0 or time.monotonic()-last_save>=300:
+        if step == initial_step+1 or step % a.every == 0 or time.monotonic()-last_save>=300 or not training_active(a,step,start,stop):
             model.eval()
             with torch.no_grad():
                 g = torch.Generator(device=a.device).manual_seed(a.seed+3)
@@ -1519,6 +1585,7 @@ def main():
     q.add_argument("--lr-warmup-steps",type=int,help="HQ default 500, legacy 0")
     q.add_argument("--lr-decay-steps",type=int,help="Optional cosine-decay length in updates; default 0 (constant after warmup)")
     q.add_argument("--lr-floor-ratio",type=positive,help="Cosine minimum as fraction of base LR; default .1")
+    q.add_argument("--keep-every",type=integer,help="Optionally retain immutable checkpoints at these absolute update milestones")
     q.add_argument("--beta",type=positive)
     q.add_argument("--degraded",help="Optional paired lossy-codec degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)

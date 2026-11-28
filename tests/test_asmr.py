@@ -32,6 +32,16 @@ class Tests(unittest.TestCase):
         self.assertTrue(torch.equal(z[:8],x[0,:8]))
         self.assertTrue(torch.isfinite(z).all())
 
+    def test_checkpoint_retention(self):
+        from asmr import retain_checkpoint,save_checkpoint
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"latest.pt";best=Path(d)/"best.pt"
+            save_checkpoint(p,dict(step=1))
+            retain_checkpoint(p,best)
+            save_checkpoint(p,dict(step=2))
+            self.assertEqual(torch.load(best,weights_only=True)["step"],1)
+            self.assertEqual(torch.load(p,weights_only=True)["step"],2)
+
     def test_open_ended_training(self):
         from asmr import training_active,codec_schedule
         from hq_codec import HQCodec
@@ -97,7 +107,10 @@ class Tests(unittest.TestCase):
             args=["--architecture","hq","--width",4,"--dim",8,"--depth",1,"--seconds",4,"--batch",1,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu"]
             run("train-codec",pcm,c,*args,"--steps",1)
             first=torch.load(c,map_location="cpu",weights_only=True)
-            run("train-codec",pcm,c,*args,"--steps",2,"--resume")
+            self.assertTrue((root/"hq.best.pt").exists())
+            run("train-codec",pcm,c,*args,"--steps",2,"--resume","--keep-every",2)
+            self.assertTrue((root/"hq.step-2.pt").exists())
+            self.assertTrue((root/"hq-samples"/"cohort-latest.json").exists())
             final=torch.load(c,map_location="cpu",weights_only=True)
             self.assertEqual(first["lr_schedule"],final["lr_schedule"])
             self.assertEqual(final["step"],2)
