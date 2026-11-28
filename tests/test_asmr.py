@@ -17,6 +17,21 @@ from refinement import MultiScaleCritic, refine_update
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_dit_prior(self):
+        from flow_transformer import FlowTransformer
+        torch.manual_seed(20)
+        m=FlowTransformer(width=32,layers=2,dim=8,patch=4)
+        x=torch.randn(4,32,8)
+        self.assertTrue(torch.equal(m(x,torch.ones(4)),torch.zeros_like(x)))
+        opt=torch.optim.AdamW(m.parameters(),lr=.002)
+        for _ in range(10):
+            opt.zero_grad();loss=flow_loss(m,x);loss.backward();opt.step()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(all(torch.isfinite(p).all() for p in m.parameters()))
+        z=sample(m.eval(),32,3,42,"cpu",x[0,:8],solver="heun")
+        self.assertTrue(torch.equal(z[:8],x[0,:8]))
+        self.assertTrue(torch.isfinite(z).all())
+
     def test_schedule(self):
         from asmr import scheduled_lr
         q=dict(start=100,base=.0001,warmup=10,decay=100,floor=.1)
@@ -59,7 +74,7 @@ class Tests(unittest.TestCase):
             refined=torch.load(ref,map_location="cpu",weights_only=True)
             self.assertTrue(all(torch.equal(v,refined["model"][k]) for k,v in final["model"].items() if k.startswith("encoder.")))
             run("prepare",pcm,lat,"--codec",ref,"--min-seconds",1,"--device","cpu")
-            run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",1,"--steps",1,"--codec",ref,"--preview-steps",2,"--device","cpu")
+            run("train",lat,p,"--prior-arch","dit","--width",32,"--layers",1,"--seconds",1,"--batch",1,"--steps",1,"--codec",ref,"--preview-steps",2,"--device","cpu")
             run("generate",p,root/"generated.wav","--codec",ref,"--steps",2,"--seconds",2,"--device","cpu")
             x,sr=sf.read(root/"generated.wav",always_2d=True)
             self.assertEqual(x.shape,(24000,2))

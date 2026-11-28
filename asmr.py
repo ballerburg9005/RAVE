@@ -24,6 +24,7 @@ from monitor import Monitor
 from evaluation import audio_metrics, latent_report
 from listener import listen
 from prior_utils import EMA, flow_times, validate_flow, temporal_features
+from flow_transformer import FlowTransformer
 from previews import choose_clips
 from acoustic_diagnostics import diagnose_pair
 from codec_audit import quick_probe, latent_oracle, synthetic_suite
@@ -349,7 +350,8 @@ def doctor(a):
     sync();rate=a.steps/max(time.monotonic()-start,1e-6)
     print(f"Codec: {sum(p.numel() for p in ae.parameters()):,} params; {rate:.2f} synthetic steps/s; estimated {rate*10800:,.0f} updates in 3h (excludes data/checkpoints)")
     del ae,opt,lossfn,x
-    model=Prior(a.prior_width,a.prior_layers,DIM,a.patch,conditional=True).to(a.device)
+    arch=a.prior_arch or ("dit" if a.architecture=="hq" else "legacy")
+    model=build_prior(prior_config(arch,a.prior_width,a.prior_layers,DIM,a.patch,True)).to(a.device)
     n=math.ceil(frames(a.context)/a.patch)*a.patch
     x=torch.randn(a.prior_batch,n,DIM,device=a.device)
     opt=torch.optim.AdamW(model.parameters(),lr=3e-4)
@@ -1002,6 +1004,16 @@ class Prior(nn.Module):
         return self.output(self.blocks(h)).reshape(b,n,d)
 
 
+def build_prior(config):
+    return FlowTransformer(**config) if config.get("architecture")=="dit" else Prior(**config)
+
+
+def prior_config(arch,width,layers,dim,patch,conditional):
+    q=dict(width=width or (256 if arch=="dit" else 128),layers=layers or (8 if arch=="dit" else 4),dim=dim,patch=patch,conditional=conditional)
+    if arch=="dit":q["architecture"]="dit"
+    return q
+
+
 def flow_loss(model, x, generator=None, time_distribution="uniform"):
     t = flow_times(x.shape[0],x.device,generator,time_distribution)
     noise = torch.randn(x.shape, device=x.device, generator=generator)
@@ -1043,13 +1055,16 @@ def train(a):
     tr, va = split_entries(rows,n,a.seed,set(m["holdout"]))
     mean,std = stats(a.cache,tr)
     mean,std = mean.to(a.device),std.to(a.device)
-    config = dict(width=a.width,layers=a.layers,dim=DIM,patch=a.patch,conditional=not a.unconditional)
+    arch=a.prior_arch or "legacy"
     if a.resume:
         old=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
+        arch=a.prior_arch or old["config"].get("architecture","legacy")
+        config=prior_config(arch,a.width or old["config"]["width"],a.layers or old["config"]["layers"],DIM,a.patch,old["config"].get("conditional",False))
         if "conditional" not in old["config"]: config.pop("conditional")
-        else: config["conditional"]=old["config"]["conditional"]
         del old
-    model = Prior(**config).to(a.device)
+    else:
+        config=prior_config(arch,a.width,a.layers,DIM,a.patch,not a.unconditional)
+    model=build_prior(config).to(a.device)
     opt = torch.optim.AdamW(model.parameters(),lr=a.lr)
     train_set = Windows(a.cache,tr,n,a.seed+1)
     val_set = Windows(a.cache,va,n,a.seed+2)
@@ -1188,7 +1203,7 @@ def generate(a):
     if file_hash(a.codec)!=ck["codec_hash"]: raise ValueError("Prior requires exact codec checkpoint used for caching")
     if ck["step"] < 1:
         raise ValueError("Checkpoint has no training updates")
-    model = Prior(**ck["config"]).to(a.device)
+    model = build_prior(ck["config"]).to(a.device)
     using_ema="ema" in ck and not a.raw_weights
     model.load_state_dict(ck["ema"] if using_ema else ck["model"])
     model.eval()
@@ -1298,7 +1313,7 @@ def evaluate_prior(a):
     if file_hash(a.codec)!=ck["codec_hash"]: raise ValueError("Wrong codec checkpoint")
     n=ck["frames"]
     _,va=split_entries(m["entries"],n,ck["seed"],set(m["holdout"]))
-    model=Prior(**ck["config"]).to(a.device)
+    model=build_prior(ck["config"]).to(a.device)
     using_ema="ema" in ck and not a.raw_weights
     model.load_state_dict(ck["ema"] if using_ema else ck["model"])
     model.eval()
@@ -1383,8 +1398,9 @@ def main():
     q.add_argument("--batch",type=integer,default=8)
     q.add_argument("--crop",type=positive)
     q.add_argument("--context",type=positive,default=60)
-    q.add_argument("--prior-width",type=integer,default=128)
-    q.add_argument("--prior-layers",type=integer,default=4)
+    q.add_argument("--prior-arch",choices=["legacy","dit"])
+    q.add_argument("--prior-width",type=integer)
+    q.add_argument("--prior-layers",type=integer)
     q.add_argument("--prior-batch",type=integer,default=4)
     q.add_argument("--patch",type=integer,default=4)
     q.add_argument("--steps",type=integer,default=10)
@@ -1479,8 +1495,9 @@ def main():
     q.add_argument("--seconds",type=positive,default=60)
     q.add_argument("--steps",type=integer,default=100000)
     q.add_argument("--minutes",type=positive,default=30)
-    q.add_argument("--width",type=integer,default=128)
-    q.add_argument("--layers",type=integer,default=4)
+    q.add_argument("--prior-arch",choices=["legacy","dit"])
+    q.add_argument("--width",type=integer)
+    q.add_argument("--layers",type=integer)
     q.add_argument("--patch",type=integer,default=4)
     q.add_argument("--codec",help="Exact codec checkpoint; enables periodic generated audio previews")
     q.add_argument("--preview-steps",type=integer,default=16)
@@ -1523,7 +1540,7 @@ def main():
     if a.command=="train-codec" and a.resume and a.init_from: p.error("Choose --resume or --init-from, not both")
     if a.command=="train-codec" and not 0<=a.degrade_prob<=1: p.error("--degrade-prob must be 0..1")
     if a.command=="train" and not 0<=a.ema_decay<1: p.error("--ema-decay must be in [0,1)")
-    if a.command == "train" and a.width % 32:
+    if a.command == "train" and a.width is not None and a.width % 32:
         p.error("--width must be a multiple of 32")
     if getattr(a,"device","cpu").startswith("cuda") and not torch.cuda.is_available():
         p.error("CUDA unavailable; fix PyTorch CUDA installation or explicitly pass --device cpu")
