@@ -1598,6 +1598,7 @@ def main():
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
     q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
+    q.add_argument("--signal-path",choices=["legacy","scaled"],help="Fresh HQ uses scaled signal path; resume retains saved architecture")
     q.add_argument("--loss-profile",choices=["legacy","physical"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)

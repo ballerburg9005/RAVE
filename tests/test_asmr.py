@@ -74,7 +74,7 @@ class Tests(unittest.TestCase):
     def test_hq_full_width(self):
         from hq_codec import HQCodec,HQAudioLoss
         for sr in (12000,24000,48000):
-            m=HQCodec(sr=sr,noise_coherence="complex",loss_profile="physical")
+            m=HQCodec(sr=sr,noise_coherence="complex",loss_profile="physical",signal_path="scaled")
             n=((2*m.valid_margin+sr+m.hop-1)//m.hop)*m.hop
             x=torch.randn(1,2,n)*.02
             opt=torch.optim.AdamW(m.parameters(),lr=.0001)
@@ -105,7 +105,14 @@ class Tests(unittest.TestCase):
             run("ingest",source,pcm,"--rate",sr)
             if sr==12000:run("doctor","--architecture","hq","--width",4,"--dim",8,"--depth",1,"--batch",1,"--steps",1,"--crop",4,"--cache",pcm,"--context",1,"--prior-width",32,"--prior-layers",1,"--prior-batch",1,"--phase2","--device","cpu")
             args=["--architecture","hq","--width",4,"--dim",8,"--depth",1,"--seconds",4,"--batch",1,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu"]
-            run("train-codec",pcm,c,*args,"--steps",1)
+            if sr==12000:
+                boot=root/"bootstrap.pt"
+                run("train-codec",pcm,boot,*args,"--structure-only","--steps",1)
+                run("train-codec",pcm,boot,*args,"--structure-only","--steps",2,"--resume")
+                from asmr import load_codec
+                self.assertTrue(load_codec(boot,"cpu").structure_only)
+                run("train-codec",pcm,c,*args,"--init-from",boot,"--steps",1)
+            else:run("train-codec",pcm,c,*args,"--steps",1)
             first=torch.load(c,map_location="cpu",weights_only=True)
             self.assertTrue((root/"hq.best.pt").exists())
             run("train-codec",pcm,c,*args,"--steps",2,"--resume","--keep-every",2)
