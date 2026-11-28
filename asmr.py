@@ -21,6 +21,7 @@ from artifacts import profile, opus_roundtrip
 from progress import Progress
 from monitor import Monitor
 from evaluation import audio_metrics, latent_report
+from listener import listen
 import torch.nn.functional as F
 
 SR, HOP, DIM = 12000, 512, 32  # preview defaults; manifests/checkpoints set runtime geometry
@@ -906,6 +907,8 @@ def main():
     q.add_argument("--steps",type=integer,default=32)
     q.add_argument("--overlap",type=positive,default=20,help="Known prefix seconds for long continuation")
     q.add_argument("--seed",type=int,default=42)
+    q = command("listen",listen,False)
+    q.add_argument("audio"); q.add_argument("--port",type=integer,default=8765)
     q = command("mark",mark,False)
     q.add_argument("audio"); q.add_argument("time",type=float)
     q.add_argument("--score",type=int,choices=[-1,0,1,2,3],default=1)

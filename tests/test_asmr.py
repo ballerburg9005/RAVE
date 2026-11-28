@@ -11,8 +11,20 @@ from artifacts import profile, opus_roundtrip
 from unittest.mock import patch
 from progress import Progress, duration
 from monitor import Monitor
+from listener import record_event
 
 class Tests(unittest.TestCase):
+    def test_listener_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"session.jsonl"
+            info=dict(seconds=20,sample_rate=12000,hop=512,seed=7)
+            row=record_event(path,info,"test",dict(event="tingle",position=2,score=3,playing=True))
+            self.assertEqual(row["latent_frame"],46)
+            row=record_event(path,info,"test",dict(event="state_on",position=3,playing=True))
+            self.assertIsNone(row["score"])
+            self.assertEqual(len(path.read_text().splitlines()),2)
+            with self.assertRaises(ValueError): record_event(path,info,"test",dict(event="tingle",position=22,score=1,playing=True))
+
     def test_tensorboard_stereo(self):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
         with tempfile.TemporaryDirectory() as d:
