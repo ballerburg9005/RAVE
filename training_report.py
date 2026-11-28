@@ -23,7 +23,7 @@ SCALARS = {
     "peak_vram_gib","spatial_val","discriminator","adversarial","feature_matching",
 }
 PREFIXES = ("train/","validation/","performance/","spatial/","diverse_validation/",
-            "flow_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/","audit/")
+            "flow_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/","audit/","fixed_panel_validation/")
 
 def git(*args, data=None):
     return subprocess.check_output(["git",*args],input=data).decode().strip()

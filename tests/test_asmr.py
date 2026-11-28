@@ -46,6 +46,31 @@ class Tests(unittest.TestCase):
             info=json.loads((out/"preview-latest.json").read_text())
             self.assertEqual([v["combined_start_seconds"] for v in info["clips"]],[0,3.25,9.5])
 
+    def test_pin_previous_panel(self):
+        import asmr
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);out=root/"samples";out.mkdir();(out/"panels").mkdir()
+            asmr.geometry(12000,512,32)
+            x=np.random.default_rng(5).normal(0,.03,(2,160000)).astype(np.float32)
+            np.save(root/"sample.npy",x)
+            row=dict(source="heldout",file="sample.npy",frames=x.shape[-1],offset_samples=1000)
+            clips=[]
+            for i,(seconds,start) in enumerate(((3,77),(6,500),(12,900))):
+                ref=f"r{i}.wav";n=seconds*12000
+                sf.write(out/ref,x[:,start:start+n].T,12000,subtype="FLOAT")
+                clips.append(dict(source=row["source"],file=row["file"],offset_samples=1000+start,seconds=seconds,reference=ref))
+            (out/"panels"/"step-6000.json").write_text(json.dumps(dict(step=6000,sample_rate=12000,hop=512,clips=clips)))
+            a=SimpleNamespace(cache=root,preview_from_step=6000)
+            first=asmr.pinned_panel(a,[row],out)
+            a.preview_from_step=None
+            second=asmr.pinned_panel(a,[row],out)
+            self.assertEqual([v[1] for v in first],[3,6,12])
+            for i,(u,v) in enumerate(zip(first,second)):
+                self.assertTrue(np.array_equal(u[2],v[2]))
+                self.assertTrue(np.array_equal(u[2][:,:round(u[1]*12000)].T,sf.read(out/f"r{i}.wav",dtype="float32")[0]))
+            self.assertEqual(json.loads((out/"preview-pinned.json").read_text())["step"],6000)
+
     def test_latent_probe(self):
         from latent_probe import target_features, fit_readout, score
         rng=np.random.default_rng(11)
@@ -94,7 +119,8 @@ class Tests(unittest.TestCase):
             self.assertEqual([v[1] for v in x],[3,6,12])
             self.assertEqual(len({v[3]["source"] for v in x}),3)
             self.assertEqual(x[0][3],y[0][3])
-            self.assertNotEqual([v[3] for v in x[1:]],[v[3] for v in y[1:]])
+            self.assertEqual([v[3] for v in x],[v[3] for v in y])
+            self.assertTrue(all(np.array_equal(u[2],v[2]) for u,v in zip(x,y)))
 
 
     def test_counterfactual_events(self):

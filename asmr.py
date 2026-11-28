@@ -367,8 +367,8 @@ def doctor(a):
 
 def panel_selection(a,va,step,n):
     # Explicit legacy flags remain usable for small experiments and CI.
-    # Default: a fixed 3s anchor, two fresh excerpts of 6s and 12s.
-    plan=([(3., "anchors"),(6., "rotating"),(12., "rotating")]
+    # Default: all three excerpts remain fixed across checkpoints.
+    plan=([(3., "fixed"),(6., "fixed"),(12., "fixed")]
           if a.audio_seconds is None and a.audio_clips is None and a.rotating_clips is None
           else [(a.audio_seconds or 3., "anchors")]*(a.audio_clips if a.audio_clips is not None else 1)
              + [(a.audio_seconds or 6., "rotating")]*(a.rotating_clips if a.rotating_clips is not None else 0))
@@ -376,7 +376,7 @@ def panel_selection(a,va,step,n):
     for i,(seconds,kind) in enumerate(plan):
         length=frames(seconds)*HOP
         # Fixed anchor must be selected independently of current step.
-        seed=a.seed+17+i*101 if kind=="anchors" else a.seed+1709+step+i*101
+        seed=a.seed+17+i*101 if kind!="rotating" else a.seed+1709+step+i*101
         choices=[r for r in va if r["source"] not in used and r["frames"]>=length]
         if not choices: choices=[r for r in va if r["frames"]>=length]
         if not choices:
@@ -390,14 +390,63 @@ def panel_selection(a,va,step,n):
     return result
 
 
+def pinned_panel(a,va,out):
+    """Reconstruct the exact original PCM windows from a previous panel.
+    Preserve the extra partial-hop context used during its original encoding.
+    Never silently substitute a different reference if a pin is invalid."""
+    pin=out/"preview-pinned.json"
+    requested=getattr(a,"preview_from_step",None)
+    if requested is not None:
+        path=out/"panels"/f"step-{requested}.json"
+        if not path.is_file(): raise ValueError(f"Cannot pin: missing {path}")
+        data=json.loads(path.read_text())
+    elif pin.is_file():
+        data=json.loads(pin.read_text())
+    else: return None
+    if data.get("sample_rate")!=SR or data.get("hop")!=HOP:
+        raise ValueError("Pinned preview geometry differs from current codec")
+    rows={(r["source"],r["file"]):r for r in va}
+    result=[]
+    for clip in data["clips"]:
+        row=rows.get((clip["source"],clip["file"]))
+        if row is None: raise ValueError("Pinned preview source is absent from held-out cache")
+        offset=clip["offset_samples"]-row["offset_samples"]
+        length=round(clip["seconds"]*SR)
+        padded=(length+HOP-1)//HOP*HOP
+        pcm=np.load(Path(a.cache)/row["file"],mmap_mode="r")
+        if offset<0 or offset+padded>pcm.shape[-1] or length<1:
+            raise ValueError("Pinned preview interval is outside original PCM")
+        audio=np.array(pcm[:,offset:offset+padded],dtype=np.float32)
+        # Existing step-specific reference is authoritative: check exact
+        # samples before reusing an old excerpt, if the WAV is still present.
+        ref=out/clip["reference"]
+        if ref.exists():
+            old,rate=sf.read(ref,always_2d=True,dtype="float32")
+            if rate!=SR or old.shape!=(length,2) or not np.array_equal(old,audio[:,:length].T):
+                raise ValueError(f"Pinned preview does not match its original reference: {ref}")
+        meta={k:clip[k] for k in ("source","file","offset_samples","rms","side_ratio","dynamics") if k in clip}
+        result.append(("fixed",length/SR,audio,meta))
+    if not result: raise ValueError("Pinned preview panel is empty")
+    if requested is not None and (not pin.exists() or json.loads(pin.read_text()).get("step")!=requested):
+        atomic_json(pin,data)
+        print(f"Pinned all preview excerpts from step {requested}; training sampler unchanged",flush=True)
+    return result
+
+
 def preview_panel(a,ae,va,out,step,monitor,n):
     panel=[]
     refs=[];recs=[]
     gap=np.zeros((round(SR*.25),2),dtype=np.float32)
     cursor=0
-    for i,(kind,seconds,audio,meta) in enumerate(panel_selection(a,va,step,n)):
+    selected=pinned_panel(a,va,out)
+    if selected is None: selected=panel_selection(a,va,step,n)
+    for i,(kind,seconds,audio,meta) in enumerate(selected):
         label=f"clip-{i+1:02d}"
-        folder=out/(f"anchors-{audio.shape[-1]}-{a.seed}" if kind=="anchors" else f"rotating/step-{step}")/label
+        if kind=="fixed":
+            identity=hashlib.sha256(json.dumps([meta.get("file"),meta.get("offset_samples"),audio.shape[-1],seconds]).encode()).hexdigest()[:16]
+            folder=out/"fixed"/identity/label
+        else:
+            folder=out/(f"anchors-{audio.shape[-1]}-{a.seed}" if kind=="anchors" else f"rotating/step-{step}")/label
         ref=folder/"reference.wav";rec=folder/f"step-{step}.wav"
         y=decode_blocks(ae,encode_blocks(ae,audio))
         # Decode whole latent frames but present precisely the requested length.
@@ -413,7 +462,7 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         detail=diagnose_pair(audio.T,y,SR,HOP)
         item=dict(meta,kind=kind,clip=label,requested_seconds=seconds,seconds=length/SR,combined_start_seconds=start_sample/SR,combined_end_seconds=cursor/SR,reference=str(ref.relative_to(out)),reconstruction=str(rec.relative_to(out)),diagnostics=detail,**q)
         panel.append(item)
-    for kind,prefix in (("anchors","diverse_validation"),("rotating","rotating_validation")):
+    for kind,prefix in (("anchors","diverse_validation"),("rotating","rotating_validation"),("fixed","fixed_panel_validation")):
         group=[q for q in panel if q["kind"]==kind]
         if not group: continue
         for key in ("snr_db","ild_error_db","spectral_log_error_db","stereo_correlation_error","local_ild_error_db","local_rms_error_db","local_correlation_error"):
@@ -1214,6 +1263,7 @@ def main():
     q.add_argument("--rotating-clips",type=integer,help="Override rotating preview count")
     q.add_argument("--audio-seconds",type=positive,help="Override preview duration; default panel is 3, 6, 12 seconds")
     q.add_argument("--no-audit-previews",dest="audit_previews",action="store_false")
+    q.add_argument("--preview-from-step",type=integer,help="Pin the exact saved preview excerpts from this step; persists across resumes")
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
     q.add_argument("--log-every",type=integer,default=20,help="TensorBoard training scalar interval in optimizer updates")
@@ -1229,6 +1279,7 @@ def main():
     q.add_argument("--every",type=integer,default=500); q.add_argument("--seed",type=int,default=42)
     q.add_argument("--audio-clips",type=integer); q.add_argument("--rotating-clips",type=integer); q.add_argument("--audio-seconds",type=positive)
     q.add_argument("--no-audit-previews",dest="audit_previews",action="store_false")
+    q.add_argument("--preview-from-step",type=integer,help="Pin the exact saved preview excerpts from this step; persists across resumes")
     q.add_argument("--progress-every",type=positive,default=10); q.add_argument("--log-every",type=integer,default=20)
     q.add_argument("--logdir"); q.add_argument("--no-tensorboard",action="store_true"); q.add_argument("--resume",action="store_true")
     q = command("probe-codec",probe_codec)
