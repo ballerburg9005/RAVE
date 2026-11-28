@@ -2,7 +2,13 @@
 
 An offline, self-supervised stereo ASMR generation research project, not a real-time instrument or a RAVE distribution. The original RAVE source remains on the archive/upstream-rave branch and in Git history. No old RAVE checkpoints are compatible.
 
-## First experiment: frozen stereo codec + small long-context flow prior
+## Target: new ASMR-trained stereo codec and new prior
+
+Both models must be trained from scratch on actual ASMR recordings. The final high-quality model must retain high-frequency whisper/mouth/rustle textures and stereo spatial cues. RAVE is an architectural reference, not a runtime dependency; its complete source is preserved on [archive/upstream-rave](https://github.com/ballerburg9005/RAVE/tree/archive/upstream-rave). See [RESEARCH.md](RESEARCH.md) for the mandatory design, fast preview and HQ acceptance tests.
+
+**Status:** the custom waveform codec is not implemented yet. The independent flow prior and SAME-S adapter below are only an optional plumbing/control experiment. A general-purpose codec cannot validate or refute the ASMR hypothesis. Do not spend substantial compute on this control if its reconstructions are inadequate.
+
+## Optional control: frozen stereo codec + small long-context flow prior
 
 Use local audio/video recordings you have permission to process. No transcripts, text prompts, DAW, VST, Max, Pure Data, or model exports are required. The pretrained SAME-S codec is a candidate, not a validated ASMR codec. It is downloaded separately under the Stability AI Community License; review https://huggingface.co/stabilityai/SAME-S before use.
 
