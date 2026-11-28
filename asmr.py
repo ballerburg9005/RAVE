@@ -24,6 +24,7 @@ from evaluation import audio_metrics, latent_report
 from listener import listen
 from prior_utils import EMA, flow_times, validate_flow, temporal_features
 from previews import choose_clips
+from acoustic_diagnostics import diagnose_pair
 from refinement import MultiScaleCritic, refine_update
 import torch.nn.functional as F
 
@@ -151,7 +152,9 @@ def write_audio(path, x):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Float WAV retains quiet details and makes clipping visible, not hidden.
-    sf.write(str(path), x, SR, subtype="FLOAT", format="WAV")
+    tmp=path.with_suffix(path.suffix+".tmp")
+    sf.write(str(tmp), x, SR, subtype="FLOAT", format="WAV")
+    tmp.replace(path)
     print(f"{path}: {len(x)/SR:.2f}s, peak={np.abs(x).max():.4f}", flush=True)
 
 
@@ -360,6 +363,39 @@ def doctor(a):
     print("Preflight passed. This measures engineering throughput, not ASMR quality.")
 
 
+def preview_panel(a,ae,va,anchors,out,step,monitor,n):
+    length=frames(a.audio_seconds)*HOP
+    rotating=choose_clips(a.cache,va,length,a.rotating_clips,a.seed+1709+step)
+    if not rotating: rotating=choose_clips(a.cache,va,n,a.rotating_clips,a.seed+1709+step)
+    panel=[]
+    for kind,clips in (("anchors",anchors),("rotating",rotating)):
+        group=[]
+        for k,(audio,meta) in enumerate(clips):
+            label=f"clip-{k+1:02d}"
+            folder=out/(f"anchors-{audio.shape[-1]}-{a.seed}" if kind=="anchors" else f"rotating/step-{step}")/label
+            ref=folder/"reference.wav";rec=folder/f"step-{step}.wav"
+            y=decode_blocks(ae,encode_blocks(ae,audio))
+            if not ref.exists(): write_audio(ref,audio.T)
+            write_audio(rec,y)
+            tag=f"{kind}/{label}"
+            monitor.audio(tag+"/reference",audio.T,SR,step)
+            monitor.audio(tag+"/reconstruction",y,SR,step)
+            q=audio_metrics(audio.T,y,SR)
+            detail=diagnose_pair(audio.T,y,SR,HOP)
+            item=dict(meta,kind=kind,clip=label,reference=str(ref.relative_to(out)),reconstruction=str(rec.relative_to(out)),diagnostics=detail,**q)
+            group.append(item);panel.append(item)
+        if group:
+            prefix="diverse_validation" if kind=="anchors" else "rotating_validation"
+            for key in ("snr_db","ild_error_db","spectral_log_error_db","stereo_correlation_error","local_ild_error_db","local_rms_error_db","local_correlation_error"):
+                monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q[key] for q in group]))})
+            for key in ("envelope_correlation","coherence_error","fine_structure_correlation","excess_grid_modulation_db"):
+                monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q["diagnostics"]["summary"][key] for q in group]))})
+    if panel:
+        payload=dict(step=step,sample_rate=SR,hop=HOP,clips=panel)
+        atomic_json(out/"panels"/f"step-{step}.json",payload)
+        atomic_json(out/"preview-latest.json",payload)
+
+
 def train_codec(a):
     check_checkpoint(a)
     start=time.monotonic()
@@ -468,25 +504,7 @@ def train_codec(a):
             monitor.scalars(step,**{"validation/loss":val,"performance/peak_vram_gib":mem,"validation/reconstruction_peak":float(np.abs(rec).max())})
             if step==initial_step+1: monitor.audio("audio/reference",ref,SR,step)
             monitor.audio("audio/reconstruction",rec,SR,step)
-            # Keep the same long references across updates, one per source
-            # when possible. Distinct tags avoid mixing audio clips in TB.
-            panel=[]
-            for k,(audio,meta) in enumerate(preview_rows):
-                label=f"clip-{k+1:02d}"
-                z=encode_blocks(ae,audio)
-                reconstruction=decode_blocks(ae,z)
-                folder=out/"diverse"/label
-                if not (folder/"reference.wav").exists() or step==initial_step+1:
-                    write_audio(folder/"reference.wav",audio.T)
-                    monitor.audio("diverse/"+label+"/reference",audio.T,SR,step)
-                write_audio(folder/f"step-{step}.wav",reconstruction)
-                monitor.audio("diverse/"+label+"/reconstruction",reconstruction,SR,step)
-                q=audio_metrics(audio.T,reconstruction,SR)
-                panel.append(dict(meta,clip=label,**q))
-            if panel:
-                atomic_json(out/"diverse"/f"step-{step}.json",dict(step=step,sample_rate=SR,clips=panel))
-                for key in ("snr_db","ild_error_db","spectral_log_error_db","stereo_correlation_error","local_ild_error_db","local_rms_error_db","local_correlation_error"):
-                    monitor.scalars(step,**{"diverse_validation/"+key:float(np.mean([q[key] for q in panel]))})
+            preview_panel(a,ae,va,preview_rows,out,step,monitor,n)
             last_save=time.monotonic()
     checkpoint()
     monitor.close()
@@ -565,15 +583,7 @@ def refine_codec(a):
                 append_log(a.checkpoint,dict(step=step,val=val,**stats))
                 monitor.scalars(step,**{"validation/loss":val})
                 print(f"refinement step={step} val={val:.4f}",flush=True)
-                for k,(audio,meta) in enumerate(preview_rows):
-                    label=f"clip-{k+1:02d}"
-                    rec=decode_blocks(ae,encode_blocks(ae,audio))
-                    folder=out/"diverse"/label
-                    if step==initial+1:
-                        write_audio(folder/"reference.wav",audio.T)
-                        monitor.audio("diverse/"+label+"/reference",audio.T,SR,step)
-                    write_audio(folder/f"step-{step}.wav",rec)
-                    monitor.audio("diverse/"+label+"/reconstruction",rec,SR,step)
+                preview_panel(a,ae,va,preview_rows,out,step,monitor,n)
                 last_save=time.monotonic()
         checkpoint()
     finally:
@@ -966,7 +976,7 @@ def evaluate(a):
         write_audio(out/(tag+".reference.wav"),ref)
         write_audio(out/(tag+".reconstruction.wav"),rec)
         q=audio_metrics(ref,rec,SR)
-        reports.append(dict(clip=tag,source=source,start_seconds=(row["offset_samples"]+offset)/SR,**q))
+        reports.append(dict(clip=tag,source=source,start_seconds=(row["offset_samples"]+offset)/SR,diagnostics=diagnose_pair(ref,rec,SR,HOP),**q))
         print(f"{tag}: waveform SNR={q['snr_db']:.2f} dB; stereo ILD error={q['ild_error_db']:.2f} dB",flush=True)
     atomic_json(out/"report.json",dict(sample_rate=SR,codec_hash=file_hash(a.codec),clips=reports,
         average={k:float(np.mean([r[k] for r in reports])) for k in ("snr_db","ild_error_db","rms_error_db","stereo_correlation_error","spectral_log_error_db","local_ild_error_db","local_rms_error_db","local_correlation_error")}))
@@ -1112,8 +1122,9 @@ def main():
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--spatial-weight",type=float,default=0.,help="Optional extra local binaural loss; use --init-from for an A/B fork")
     q.add_argument("--init-from",help="Start new codec run from matching existing weights with fresh optimizer")
-    q.add_argument("--audio-clips",type=integer,default=6,help="Number of diverse held-out audio previews")
-    q.add_argument("--audio-seconds",type=positive,default=10,help="Duration of each diverse validation preview")
+    q.add_argument("--audio-clips",type=integer,default=3,help="Fixed held-out anchor previews")
+    q.add_argument("--rotating-clips",type=integer,default=3,help="Fresh held-out previews per checkpoint")
+    q.add_argument("--audio-seconds",type=positive,default=20,help="Duration of each validation preview")
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
     q.add_argument("--log-every",type=integer,default=20,help="TensorBoard training scalar interval in optimizer updates")
@@ -1127,7 +1138,7 @@ def main():
     q.add_argument("--lr",type=positive,default=1e-4); q.add_argument("--adv-weight",type=positive,default=.1); q.add_argument("--fm-weight",type=positive,default=1.)
     q.add_argument("--minutes",type=positive,default=30); q.add_argument("--steps",type=integer,default=100000)
     q.add_argument("--every",type=integer,default=500); q.add_argument("--seed",type=int,default=42)
-    q.add_argument("--audio-clips",type=integer,default=6); q.add_argument("--audio-seconds",type=positive,default=10)
+    q.add_argument("--audio-clips",type=integer,default=3); q.add_argument("--rotating-clips",type=integer,default=3); q.add_argument("--audio-seconds",type=positive,default=20)
     q.add_argument("--progress-every",type=positive,default=10); q.add_argument("--log-every",type=integer,default=20)
     q.add_argument("--logdir"); q.add_argument("--no-tensorboard",action="store_true"); q.add_argument("--resume",action="store_true")
     q = command("evaluate",evaluate)

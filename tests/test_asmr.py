@@ -17,6 +17,25 @@ from refinement import MultiScaleCritic, refine_update
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_acoustic_diagnostics(self):
+        from acoustic_diagnostics import diagnose_pair
+        rng=np.random.default_rng(13)
+        x=rng.normal(0,.03,(24000,2))
+        same=diagnose_pair(x,x,12000,512)["summary"]
+        self.assertAlmostEqual(same["envelope_correlation"],1.)
+        self.assertAlmostEqual(same["coherence_error"],0.)
+        self.assertAlmostEqual(same["excess_grid_modulation_db"],0.)
+        y=x.copy();y[:,1]=np.roll(y[:,1],4)
+        d=diagnose_pair(x,y,12000,512)
+        self.assertEqual(d["lag"][1]["lag_samples"],4)
+        self.assertGreater(d["summary"]["coherence_error"],.01)
+        y=x*(1+.8*np.cos(2*np.pi*np.arange(len(x))/512))[:,None]
+        d=diagnose_pair(x,y,12000,512)
+        self.assertGreater(d["summary"]["excess_grid_modulation_db"],3)
+        z=diagnose_pair(np.zeros_like(x),np.zeros_like(x),12000,512)
+        self.assertTrue(np.isfinite(z["summary"]["coherence_error"]))
+
+
     def test_spatial_loss(self):
         from evaluation import audio_metrics
         torch.manual_seed(7)
