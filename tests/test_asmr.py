@@ -17,6 +17,33 @@ from refinement import MultiScaleCritic, refine_update
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_hq_codec(self):
+        from hq_codec import HQCodec,HQAudioLoss,augment_stereo
+        for sr in (12000,24000,48000):
+            m=HQCodec(sr=sr,width=4,dim=8,depth=1)
+            x=torch.randn(2,2,m.hop*4)*.02
+            y,kl=m(x)
+            self.assertEqual(y.shape,x.shape)
+            loss=HQAudioLoss(m)(x,y)+.005*kl
+            self.assertTrue(torch.isfinite(loss));loss.backward()
+            self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters()))
+            m.eval()
+            with torch.no_grad():
+                z=m.encode(x)
+                y=m.decode(z);again=m.decode(z)
+                self.assertTrue(torch.equal(y,again))
+                self.assertFalse(torch.equal(y,m.decode(z,noise=False)))
+            a,b=augment_stereo(x,x)
+            self.assertTrue(torch.equal(a,b))
+    def test_hq_noise_overlap(self):
+        from hq_codec import StereoFilteredNoise
+        m=StereoFilteredNoise(4,12000).eval()
+        x=torch.randn(1,4,256)
+        with torch.no_grad():
+            a=m(x,offset=0)
+            b=m(x[...,64:192],offset=64)
+        self.assertTrue(torch.allclose(a[...,96:160],b[...,32:96],atol=1e-7,rtol=1e-5))
+
     def test_combined_preview(self):
         import asmr
         from types import SimpleNamespace

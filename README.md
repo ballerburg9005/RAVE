@@ -196,3 +196,14 @@ python training_report.py --publish
 ```
 
 Each candidate starts from identical model/optimizer/RNG state and uses identical random crops, with separate held-out recordings and a fixed evaluation panel. Reports include per-clip results, gradient norms, clipping rate and learning curves; no model is overwritten. This is a short screening experiment, not a proof of long-term convergence. Currently supports clean-input base codec checkpoints only. Run without simultaneous GPU training for accurate throughput and memory.
+
+## HQ stereo architecture (new weights)
+
+The original miniature codec remains `--architecture legacy` for old checkpoints. The separate `--architecture hq` uses RAVE v2-small-scale width 48, 64 continuous latents, weight-normalized dilated residual layers, resize-convolution upsampling (or --upsample transpose), a learned correlated stereo subband filtered-noise branch, valid center cropping, and per-example/channel/band-balanced fullband and subband spectral objectives. Native 12/24/48 kHz, constant latent frame rate. No external pretrained models. All old checkpoints and reporting remain available. HQ defaults to 4-second total input crops and beta .005 with 10,000-update warmup; the usable center excludes conservative receptive-field margins. Stereo swap and joint gain augmentation preserve both channels' relative level and paired target alignment. Test hardware first:
+
+```sh
+python asmr.py doctor --architecture hq --batch 8 --steps 20
+python asmr.py train-codec pcm12 runs/hq12.pt --architecture hq --batch 8 --minutes 30 --every 500
+```
+
+This is a fresh architecture, not a compatible continuation of the old codec. The noise branch is a stochastic waveform component, not a spectrogram vocoder; evaluation uses deterministic absolute-position excitation. HQ is an engineering design, not yet a demonstrated quality result. Choose 24/48 kHz by ingesting original files at native target rate and training new weights. See the RAVE paper https://arxiv.org/abs/2111.05011 and upsampling study https://arxiv.org/abs/2010.14356 .

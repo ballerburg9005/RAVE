@@ -17,6 +17,7 @@ import soundfile as sf
 import torch
 from torch import nn
 from codec import Codec, AudioLoss, SpatialLoss
+from hq_codec import HQCodec, HQAudioLoss, augment_stereo
 from artifacts import profile, codec_roundtrip
 from progress import Progress
 from monitor import Monitor
@@ -52,11 +53,25 @@ def file_hash(path):
     return h.hexdigest()
 
 
+def build_codec(config):
+    return HQCodec(**config) if config.get("architecture")=="hq" else Codec(**config)
+
+
+def build_loss(ae):
+    return (HQAudioLoss(ae) if isinstance(ae,HQCodec) else AudioLoss(ae.sr)).to(next(ae.parameters()).device)
+
+
+def codec_config(a,sr):
+    if a.architecture=="hq":
+        return dict(sr=sr,width=a.width or 48,dim=a.dim or 64,depth=a.depth or 3,architecture="hq",upsample=a.upsample)
+    return dict(sr=sr,width=a.width or 16,dim=a.dim or 32,depth=a.depth or 2)
+
+
 def load_codec(path,device):
     ck=torch.load(path,map_location="cpu",weights_only=True)
     if ck.get("kind")!="rave-offline-v1" or ck["step"]<1:
         raise ValueError("Expected a trained ASMR codec checkpoint")
-    ae=Codec(**ck["config"]).to(device)
+    ae=build_codec(ck["config"]).to(device)
     ae.load_state_dict(ck["model"])
     geometry(ae.sr,ae.hop,ae.dim)
     return ae.eval()
@@ -118,8 +133,9 @@ def encode(ae, x):
 
 
 @torch.inference_mode()
-def decode(ae, z):
-    x = ae.decode(torch.as_tensor(z, dtype=torch.float32, device=next(ae.parameters()).device)[None])
+def decode(ae, z, offset=0):
+    tensor=torch.as_tensor(z,dtype=torch.float32,device=next(ae.parameters()).device)[None]
+    x=ae.decode(tensor,offset=offset) if isinstance(ae,HQCodec) else ae.decode(tensor)
     if x.ndim != 3 or x.shape[:2] != (1, 2) or not torch.isfinite(x).all():
         raise RuntimeError(f"Invalid decoder output {tuple(x.shape)}")
     return x[0].float().cpu().numpy().T
@@ -129,7 +145,7 @@ def encode_blocks(ae,x,block_seconds=10):
     n=x.shape[-1]//HOP
     if n<1: raise ValueError("Audio too short")
     block=frames(block_seconds)
-    context=64
+    context=max(64,getattr(ae,"context_frames",64))
     parts=[]
     for i in range(0,n,block):
         lo=max(0,i-context); hi=min(n,i+block+context)
@@ -141,11 +157,11 @@ def encode_blocks(ae,x,block_seconds=10):
 def decode_blocks(ae,z,block_seconds=10):
     n=z.shape[-1]
     block=frames(block_seconds)
-    context=64
+    context=max(64,getattr(ae,"context_frames",64))
     parts=[]
     for i in range(0,n,block):
         lo=max(0,i-context);hi=min(n,i+block+context)
-        y=decode(ae,z[:,lo:hi])
+        y=decode(ae,z[:,lo:hi],offset=lo)
         parts.append(y[(i-lo)*HOP:(min(n,i+block)-lo)*HOP])
     return np.concatenate(parts,axis=0)
 
@@ -307,12 +323,13 @@ def doctor(a):
         print("CPU diagnostic only; not a GPU training-speed test")
     torch.manual_seed(42)
     torch.set_float32_matmul_precision("high")
-    ae=Codec(sr=a.rate,width=a.width,dim=a.dim,depth=a.depth).to(a.device)
+    ae=build_codec(codec_config(a,a.rate)).to(a.device)
     geometry(ae.sr,ae.hop,ae.dim)
-    n=frames(a.crop)*HOP
+    n=frames(a.crop if a.crop is not None else (4. if isinstance(ae,HQCodec) else 1.3))*HOP
+    codec_crop=n
     # Distinct stereo signals with transients, not an ASMR quality benchmark.
     x=torch.randn(a.batch,2,n,device=a.device)*.03
-    lossfn=AudioLoss(SR).to(a.device)
+    lossfn=build_loss(ae)
     opt=torch.optim.AdamW(ae.parameters(),lr=3e-4)
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
     def sync():
@@ -353,7 +370,7 @@ def doctor(a):
     if a.cache:
         m,_=manifest(a.cache,"pcm-v1")
         if m["sample_rate"]!=a.rate: raise ValueError("Cache rate differs from --rate")
-        tr,va=split_entries(m["entries"],math.ceil(a.crop*SR/HOP)*HOP,42)
+        tr,va=split_entries(m["entries"],codec_crop,42)
         holdout={r["source"] for r in va}
         # prior needs patch-aligned windows within individual cached chunks.
         need=math.ceil(frames(a.context)/a.patch)*a.patch*HOP
@@ -510,10 +527,12 @@ def train_codec(a):
     torch.manual_seed(a.seed)
     torch.set_float32_matmul_precision("high")
     m,fingerprint=manifest(a.cache,"pcm-v1")
-    config=dict(sr=m["sample_rate"],width=a.width,dim=a.dim,depth=a.depth)
-    ae=Codec(**config).to(a.device)
+    config=codec_config(a,m["sample_rate"])
+    ae=build_codec(config).to(a.device)
     geometry(ae.sr,ae.hop,ae.dim)
-    n=frames(a.seconds)*HOP
+    n=frames(a.seconds if a.seconds is not None else (4. if isinstance(ae,HQCodec) else 1.3))*HOP
+    if isinstance(ae,HQCodec) and n<2*ae.valid_margin+SR//4:
+        raise ValueError(f"HQ crop too short for valid-signal training; use --seconds >= {(2*ae.valid_margin+SR//4)/SR:.2f}")
     tr,va=split_entries(m["entries"],n,a.seed)
     holdout=sorted({r["source"] for r in va})
     degradation_hash=None
@@ -525,9 +544,11 @@ def train_codec(a):
     # Preserve the original validation curve for resumed runs; add a separate
     # diverse, long-clip monitor instead of silently changing its definition.
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
-    lossfn=AudioLoss(SR).to(a.device)
+    lossfn=build_loss(ae)
     spatialfn=SpatialLoss(SR).to(a.device)
-    opt=torch.optim.AdamW(ae.parameters(),lr=a.lr if a.lr is not None else 3e-4)
+    if a.beta is None: a.beta=.005 if isinstance(ae,HQCodec) else 1e-4
+    warmup=10000 if isinstance(ae,HQCodec) else 1000
+    opt=torch.optim.AdamW(ae.parameters(),lr=a.lr if a.lr is not None else (1e-4 if isinstance(ae,HQCodec) else 3e-4))
     step=0
     parent_hash=None
     init_step=0
@@ -556,6 +577,7 @@ def train_codec(a):
         torch.set_rng_state(ck["torch_rng"].cpu())
         if a.device.startswith("cuda") and ck["cuda_rng"] is not None:
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
+    if isinstance(ae,HQCodec): print(f"HQ valid center: {(n-2*ae.valid_margin)/SR:.3f}s; context per side: {ae.valid_margin/SR:.3f}s; beta={a.beta:g}",flush=True)
     print(f"Effective learning rate: {opt.param_groups[0]['lr']:.6g}",flush=True)
     def checkpoint():
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",config=config,cache=fingerprint,seed=a.seed,
@@ -576,20 +598,24 @@ def train_codec(a):
         x,inp=train_set.paired_batch(a.batch,a.degraded,a.degrade_prob)
         x=x.transpose(1,2).contiguous().to(a.device)
         inp=inp.transpose(1,2).contiguous().to(a.device)
+        if isinstance(ae,HQCodec): x,inp=augment_stereo(x,inp)
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
             y,kl=ae(inp)
         recon=lossfn(x,y)
-        spatial,spatial_terms=spatialfn(x,y) if a.spatial_weight else (recon.new_zeros(()),{})
-        loss=recon+a.spatial_weight*spatial+a.beta*min(1,(step+init_step+1)/1000)*kl
+        spatial_x,spatial_y=(lossfn.crop(x),lossfn.crop(y)) if isinstance(ae,HQCodec) else (x,y)
+        spatial,spatial_terms=spatialfn(spatial_x,spatial_y) if a.spatial_weight else (recon.new_zeros(()),{})
+        loss=recon+a.spatial_weight*spatial+a.beta*min(1,(step+init_step+1)/warmup)*kl
         if not torch.isfinite(loss): raise RuntimeError("Nonfinite loss")
         loss.backward()
-        nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
+        grad=nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
         opt.step();step+=1
         eta=progress.report(step,a.every,last_save)
         if step==initial_step+1 or step%a.log_every==0 or eta is not None:
             monitor.scalars(step,**{"train/loss":loss.item(),"train/recon":recon.item(),"train/kl":kl.item(),"train/lr":opt.param_groups[0]["lr"]})
             if a.spatial_weight: monitor.scalars(step,**{"spatial/train_"+k:v.item() for k,v in spatial_terms.items()})
+            monitor.scalars(step,**{"train/gradient_norm":grad.item(),"train/beta_effective":a.beta*min(1,(step+init_step)/warmup)})
+            if isinstance(ae,HQCodec): monitor.scalars(step,**{"train/hq_"+k:v.item() for k,v in lossfn.last.items()})
         if eta is not None:
             print(f"recon={recon.item():.4f} kl={kl.item():.4f} total={loss.item():.4f}",flush=True)
             monitor.scalars(step,**{"performance/"+k:v for k,v in eta.items() if k!="step"})
@@ -598,7 +624,7 @@ def train_codec(a):
             with torch.no_grad():
                 y,_=ae(fixed)
                 val=lossfn(fixed,y).item()
-                vsp,vterms=spatialfn(fixed,y)
+                vsp,vterms=spatialfn(lossfn.crop(fixed),lossfn.crop(y)) if isinstance(ae,HQCodec) else spatialfn(fixed,y)
             elapsed=time.monotonic()-start
             mem=torch.cuda.max_memory_allocated(a.device)/2**30 if a.device.startswith("cuda") else 0
             print(f"step={step} recon={recon.item():.4f} kl={kl.item():.4f} val={val:.4f} steps/s={(step-initial_step)/max(elapsed,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
@@ -635,7 +661,7 @@ def compare_codec_lr(a):
     if not holdout: raise ValueError("Empty holdout")
     out=Path(a.output);out.mkdir(parents=True,exist_ok=True)
     torch.set_float32_matmul_precision("high")
-    lossfn=AudioLoss(sr).to(a.device);spatialfn=SpatialLoss(sr).to(a.device)
+    spatialfn=SpatialLoss(sr).to(a.device)
     weight=ck.get("spatial_weight",0.)
     beta=ck["beta"]
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
@@ -648,7 +674,7 @@ def compare_codec_lr(a):
                 mu,logvar=model.distribution(x)
                 y=model.decode(mu)
                 recon=lossfn(x,y)
-                sp,terms=spatialfn(x,y)
+                sp,terms=spatialfn(lossfn.crop(x),lossfn.crop(y)) if isinstance(model,HQCodec) else spatialfn(x,y)
                 kl=.5*(mu.square()+logvar.exp()-logvar-1).mean()
                 xx=x[0].T.cpu().numpy();yy=y[0].T.cpu().numpy()
                 q=audio_metrics(xx,yy,sr)
@@ -663,7 +689,8 @@ def compare_codec_lr(a):
         # load_state_dict can alias CPU tensors; deep-copy optimizer state for
         # each branch so candidates cannot contaminate the starting point.
         import copy
-        model=Codec(**ck["config"]).to(a.device)
+        model=build_codec(ck["config"]).to(a.device)
+        lossfn=build_loss(model)
         model.load_state_dict(ck["model"])
         opt=torch.optim.AdamW(model.parameters(),lr=rate)
         opt.load_state_dict(copy.deepcopy(ck["optimizer"]))
@@ -678,11 +705,12 @@ def compare_codec_lr(a):
         for step in range(1,a.steps+1):
             model.train()
             x=windows.batch(batch).transpose(1,2).contiguous().to(a.device)
+            if isinstance(model,HQCodec): x,_=augment_stereo(x,x)
             opt.zero_grad(set_to_none=True)
             with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
                 y,kl=model(x)
-            recon=lossfn(x,y);sp,_=spatialfn(x,y)
-            loss=recon+weight*sp+beta*min(1,(ck["step"]+ck.get("init_step",0)+step)/1000)*kl
+            recon=lossfn(x,y);sp,_=spatialfn(lossfn.crop(x),lossfn.crop(y)) if isinstance(model,HQCodec) else spatialfn(x,y)
+            loss=recon+weight*sp+beta*min(1,(ck["step"]+ck.get("init_step",0)+step)/(10000 if isinstance(model,HQCodec) else 1000))*kl
             if not torch.isfinite(loss): raise RuntimeError("Nonfinite LR candidate")
             loss.backward()
             grad=nn.utils.clip_grad_norm_(model.parameters(),5,error_if_nonfinite=True)
@@ -722,7 +750,7 @@ def refine_codec(a):
     ae.requires_grad_(False)
     ae.decoder.requires_grad_(True)
     critic=MultiScaleCritic(a.critic_width).to(a.device)
-    lossfn=AudioLoss(SR).to(a.device)
+    lossfn=build_loss(ae)
     opt_g=torch.optim.AdamW(ae.decoder.parameters(),lr=a.lr,betas=(.8,.99))
     opt_d=torch.optim.AdamW(critic.parameters(),lr=a.lr,betas=(.8,.99))
     settings=dict(crop=n,batch=a.batch,seed=a.seed,critic_width=a.critic_width,lr=a.lr,
@@ -1301,11 +1329,13 @@ def main():
         return q
     q = command("doctor",doctor)
     q.add_argument("--rate",type=int,choices=[12000,24000,48000],default=12000)
-    q.add_argument("--width",type=integer,default=16)
-    q.add_argument("--dim",type=integer,default=32)
-    q.add_argument("--depth",type=int,choices=[1,2,3],default=2)
+    q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
+    q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
+    q.add_argument("--width",type=integer)
+    q.add_argument("--dim",type=integer)
+    q.add_argument("--depth",type=int,choices=[1,2,3])
     q.add_argument("--batch",type=integer,default=8)
-    q.add_argument("--crop",type=positive,default=1.3)
+    q.add_argument("--crop",type=positive)
     q.add_argument("--context",type=positive,default=60)
     q.add_argument("--prior-width",type=integer,default=128)
     q.add_argument("--prior-layers",type=integer,default=4)
@@ -1334,16 +1364,18 @@ def main():
     q.add_argument("--seed",type=int,default=42)
     q = command("train-codec",train_codec)
     q.add_argument("cache"); q.add_argument("checkpoint")
-    q.add_argument("--seconds",type=positive,default=1.3)
-    q.add_argument("--width",type=integer,default=16)
-    q.add_argument("--dim",type=integer,default=32)
-    q.add_argument("--depth",type=int,choices=[1,2,3],default=2)
+    q.add_argument("--seconds",type=positive)
+    q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
+    q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
+    q.add_argument("--width",type=integer)
+    q.add_argument("--dim",type=integer)
+    q.add_argument("--depth",type=int,choices=[1,2,3])
     q.add_argument("--batch",type=integer,default=8)
     q.add_argument("--steps",type=integer,default=100000)
     q.add_argument("--minutes",type=positive,default=180)
     q.add_argument("--every",type=integer,default=500)
     q.add_argument("--lr",type=positive,help="Default 3e-4 for new runs; preserve saved LR on resume unless explicitly specified")
-    q.add_argument("--beta",type=positive,default=1e-4)
+    q.add_argument("--beta",type=positive)
     q.add_argument("--degraded",help="Optional paired lossy-codec degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--spatial-weight",type=float,default=0.,help="Optional extra local binaural loss; use --init-from for an A/B fork")
