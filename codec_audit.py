@@ -81,17 +81,19 @@ def quick_probe(ae,x):
     x=x.detach().float()
     region,margin=valid_region(ae,x.shape[-1])
     hq=hasattr(ae.decoder,"noise")
+    bootstrap=bool(getattr(ae,"structure_only",False))
+    def actual_decode(z):return ae.decode(z,noise=not bootstrap) if hq else ae.decode(z)
     def array(z):return stereo_np(z)[region]
     def structural_decode(z):return ae.decode(z,noise=False) if hq else ae.decode(z)
     mu,logvar=ae.distribution(x)
-    rec=ae.decode(mu)
+    rec=actual_decode(mu)
     src=array(x);base=array(rec)
     deterministic=structural_decode(mu)
     structural=array(deterministic)
     rng=torch.Generator(device=x.device).manual_seed(917)
     eps=torch.randn(mu.shape,device=x.device,generator=rng)
-    sampled=ae.decode(mu+eps*torch.exp(.5*logvar))
-    zero=ae.decode(torch.zeros_like(mu))
+    sampled=actual_decode(mu+eps*torch.exp(.5*logvar))
+    zero=actual_decode(torch.zeros_like(mu))
     swapped=structural_decode(ae.encode(x.flip(1))).flip(1)
     quieter=structural_decode(ae.encode(x*.25))*4
     k=hop//2
@@ -105,7 +107,7 @@ def quick_probe(ae,x):
     latent_margin=margin//hop
     m=mu[...,latent_margin:mu.shape[-1]-latent_margin] if latent_margin else mu
     v=logvar[...,latent_margin:logvar.shape[-1]-latent_margin] if latent_margin else logvar
-    result=dict(valid_center_samples=len(src),excluded_edge_samples_per_side=margin,
+    result=dict(structure_only=bootstrap,valid_center_samples=len(src),excluded_edge_samples_per_side=margin,
         full_valid_context=not hq or bool(margin),equivariance_noise_disabled=hq,
         latent=dict(mean_rms=float(m.square().mean().sqrt()),posterior_std_mean=float(torch.exp(.5*v).mean()),
         posterior_std_per_dim=torch.exp(.5*v).mean((0,2)).cpu().tolist(),
@@ -119,7 +121,7 @@ def quick_probe(ae,x):
         frequency_fingerprint=fingerprint(src,base,sr,hop))
     if hq:
         difference=base-structural
-        result["noise_branch"]=dict(without_noise=measure(src,structural,sr,hop),
+        result["noise_branch"]=dict(enabled=not bootstrap,without_noise=measure(src,structural,sr,hop),
             noise_component_dbfs=db(np.mean(difference.astype(np.float64)**2,axis=0)).tolist(),
             noise_fraction_of_output_power=(np.mean(difference.astype(np.float64)**2,axis=0)/np.maximum(np.mean(base.astype(np.float64)**2,axis=0),1e-12)).tolist(),
             noise_off_fingerprint=fingerprint(src,structural,sr,hop))
@@ -135,31 +137,33 @@ def latent_oracle(ae,x,steps=60,spatial_weight=None):
     lossfn=(HQAudioLoss(ae) if hq else AudioLoss(ae.sr)).to(x.device)
     weight=(0. if hq else .25) if spatial_weight is None else spatial_weight
     spatial=SpatialLoss(ae.sr).to(x.device)
+    bootstrap=bool(getattr(ae,"structure_only",False))
+    def dec(z):return ae.decode(z,noise=not bootstrap) if hq else ae.decode(z)
     def objective(y):
         if not weight:return lossfn(x,y)
         xx,yy=(lossfn.crop(x),lossfn.crop(y)) if hq else (x,y)
         sp,_=spatial(xx,yy)
         return lossfn(x,y)+weight*sp
     with torch.no_grad():
-        mu=ae.encode(x);initial=ae.decode(mu)
+        mu=ae.encode(x);initial=dec(mu)
         first=float(objective(initial))
     z=mu.detach().clone().requires_grad_(True)
     opt=torch.optim.Adam([z],lr=.03)
     best=first;best_z=mu.clone();history=[first]
     for i in range(steps):
         opt.zero_grad(set_to_none=True)
-        value=objective(ae.decode(z))
+        value=objective(dec(z))
         if not torch.isfinite(value): break
         grad,=torch.autograd.grad(value,z)
         if not torch.isfinite(grad).all():break
         z.grad=grad
         opt.step()
         with torch.no_grad():
-            val=float(objective(ae.decode(z)))
+            val=float(objective(dec(z)))
             if math.isfinite(val) and val<best:best=val;best_z=z.detach().clone()
         if (i+1)%10==0 or i+1==steps:history.append(best)
     with torch.no_grad():
-        final=ae.decode(best_z)
+        final=dec(best_z)
     region,margin=valid_region(ae,x.shape[-1])
     src=stereo_np(x)[region];a=stereo_np(initial)[region];b=stereo_np(final)[region]
     return dict(objective_family="hq" if hq else "legacy",spatial_weight=weight,valid_center_samples=len(src),excluded_edge_samples_per_side=margin,initial_objective=first,best_objective=best,relative_improvement=(first-best)/max(first,1e-12),
@@ -186,7 +190,8 @@ def synthetic_suite(ae):
         delay=max(1,round(sr*.0004))
         stereo=np.stack([v,np.r_[np.zeros(delay),v[:-delay]]*.5],axis=0).astype(np.float32)
         x=torch.from_numpy(stereo[None]).to(device)
-        y=ae.decode(ae.encode(x))
+        z=ae.encode(x)
+        y=ae.decode(z,noise=not getattr(ae,"structure_only",False)) if hasattr(ae.decoder,"noise") else ae.decode(z)
         region,_=valid_region(ae,n)
         a=stereo.T[region];b=stereo_np(y)[region]
         out[f"noise_{lo}_{hi}Hz"]=dict(metrics=measure(a,b,sr,hop),fingerprint=fingerprint(a,b,sr,hop))

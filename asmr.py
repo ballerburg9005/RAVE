@@ -376,7 +376,7 @@ def doctor(a):
         sync();start=time.monotonic()
         for _ in range(a.steps):codec_step(True)
         sync();rate=a.steps/max(time.monotonic()-start,1e-6)
-        print(f"Real PCM codec: {rate:.2f} steps/s including disk sampling and transfers; {rate*10800:,.0f} updates in 3h (excludes periodic previews)",flush=True)
+        print(f"Real PCM codec: {rate:.2f} steps/s; {rate*a.batch:.1f} crops/s including disk sampling and transfers",flush=True)
     if a.phase2:
         del opt
         ae.eval().requires_grad_(False);ae.decoder.requires_grad_(True)
@@ -750,6 +750,7 @@ def train_codec(a):
     monitor=Monitor(a.checkpoint,step,not a.no_tensorboard,a.logdir)
     monitor.text("run/config",json.dumps(vars(a),default=str,indent=2),step)
     stop,previous=stop_handler()
+    validation_seconds=0.
     while training_active(a,step,start,stop):
         ae.train()
         x,inp=train_set.paired_batch(a.batch,a.degraded,a.degrade_prob)
@@ -772,12 +773,18 @@ def train_codec(a):
         if step==initial_step+1 or step%a.log_every==0 or eta is not None:
             monitor.scalars(step,**{"train/loss":loss.item(),"train/recon":recon.item(),"train/kl":kl.item(),"train/lr":opt.param_groups[0]["lr"]})
             if a.spatial_weight: monitor.scalars(step,**{"spatial/train_"+k:v.item() for k,v in spatial_terms.items()})
-            monitor.scalars(step,**{"train/gradient_norm":grad.item(),"train/beta_effective":a.beta*min(1,(step+init_step)/warmup)})
+            monitor.scalars(step,**{"train/gradient_norm":grad.item(),"train/beta_effective":0. if a.structure_only else a.beta*min(1,(step+init_step)/warmup)})
+            if hq:
+                # Relative signal and gradient scales reveal early encoder collapse.
+                def gradnorm(params):
+                    return float(torch.stack([p.grad.detach().float().norm().square() for p in params if p.grad is not None]).sum().sqrt())
+                monitor.scalars(step,**{"train/encoder_grad_norm":gradnorm(ae.encoder.parameters()),"train/decoder_grad_norm":gradnorm(ae.decoder.parameters()),"train/structure_only":float(a.structure_only)})
             if isinstance(ae,HQCodec): monitor.scalars(step,**{"train/hq_"+k:v.item() for k,v in lossfn.last.items()})
         if eta is not None:
             print(f"recon={recon.item():.4f} kl={kl.item():.4f} total={loss.item():.4f}",flush=True)
             monitor.scalars(step,**{"performance/"+k:v for k,v in eta.items() if k!="step"})
         if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=300 or not training_active(a,step,start,stop):
+            validation_start=time.monotonic()
             ae.eval()
             with torch.no_grad():
                 mu,logvar=ae.distribution(fixed)
@@ -811,6 +818,9 @@ def train_codec(a):
             monitor.scalars(step,**{"validation/loss":val,"performance/peak_vram_gib":mem,"validation/reconstruction_peak":float(np.abs(rec).max())})
             preview_panel(a,ae,va,out,step,monitor,n)
             last_save=time.monotonic()
+            overhead=last_save-validation_start;validation_seconds+=overhead
+            monitor.scalars(step,**{"performance/validation_seconds":overhead,"performance/validation_fraction":validation_seconds/max(last_save-start,1e-6),"performance/training_crops_per_second":a.batch*(step-initial_step)/max(last_save-start-validation_seconds,1e-6)})
+            print(f"Validation and preview took {overhead:.2f}s; cumulative overhead {100*validation_seconds/max(last_save-start,1e-6):.1f}%",flush=True)
     checkpoint()
     monitor.close()
     signal.signal(signal.SIGINT,previous)

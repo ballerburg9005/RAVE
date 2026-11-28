@@ -229,6 +229,12 @@ class Tests(unittest.TestCase):
         with torch.no_grad():
             a,_=m(x,structure_only=True);b,_=m(x,structure_only=True)
             self.assertTrue(torch.equal(a,b))
+            from codec_audit import quick_probe
+            m.eval();m.structure_only=True
+            q=quick_probe(m,x[:1])
+            self.assertTrue(q["structure_only"])
+            self.assertFalse(q["noise_branch"]["enabled"])
+            self.assertEqual(q["noise_branch"]["noise_fraction_of_output_power"],[0.,0.])
 
     def test_hq_noise_overlap(self):
         from hq_codec import StereoFilteredNoise
