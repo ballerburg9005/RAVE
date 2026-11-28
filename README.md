@@ -4,7 +4,7 @@ An offline, self-supervised stereo ASMR generation research project, not a real-
 
 ## Target: new ASMR-trained stereo codec and new prior
 
-Both models must be trained from scratch on actual ASMR recordings. The final high-quality model must retain high-frequency whisper/mouth/rustle textures and stereo spatial cues. RAVE is an architectural reference, not a runtime dependency; its complete source is preserved on [archive/upstream-rave](https://github.com/ballerburg9005/RAVE/tree/archive/upstream-rave). See [RESEARCH.md](RESEARCH.md) for the mandatory design, fast preview and HQ acceptance tests.
+Both models must learn new weights from actual ASMR recordings. Reuse established architectural designs and validated implementation components rather than inventing everything from scratch. First target a 12 kHz stereo ultra-fast preview, then 24 kHz and 48 kHz fidelity tiers; low-rate results test engineering and sequence learning, not full-band ASMR efficacy. The final high-quality model must retain high-frequency whisper/mouth/rustle textures and stereo spatial cues. RAVE is an architectural reference, not a runtime dependency; its complete source is preserved on [archive/upstream-rave](https://github.com/ballerburg9005/RAVE/tree/archive/upstream-rave). See [RESEARCH.md](RESEARCH.md) for the mandatory design, fast preview and HQ acceptance tests.
 
 **Status:** the custom waveform codec is not implemented yet. The independent flow prior and SAME-S adapter below are only an optional plumbing/control experiment. A general-purpose codec cannot validate or refute the ASMR hypothesis. Do not spend substantial compute on this control if its reconstructions are inadequate.
 
