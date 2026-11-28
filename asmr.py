@@ -22,6 +22,7 @@ from progress import Progress
 from monitor import Monitor
 from evaluation import audio_metrics, latent_report
 from listener import listen
+from prior_utils import EMA, flow_times, validate_flow, temporal_features
 import torch.nn.functional as F
 
 SR, HOP, DIM = 12000, 512, 32  # preview defaults; manifests/checkpoints set runtime geometry
@@ -563,8 +564,8 @@ class Prior(nn.Module):
         return self.output(self.blocks(h)).reshape(b,n,d)
 
 
-def flow_loss(model, x, generator=None):
-    t = torch.rand(x.shape[0], device=x.device, generator=generator)
+def flow_loss(model, x, generator=None, time_distribution="uniform"):
+    t = flow_times(x.shape[0],x.device,generator,time_distribution)
     noise = torch.randn(x.shape, device=x.device, generator=generator)
     mix = x*(1-t[:,None,None]) + noise*t[:,None,None]
     if not model.conditional:
@@ -614,12 +615,15 @@ def train(a):
     opt = torch.optim.AdamW(model.parameters(),lr=a.lr)
     train_set = Windows(a.cache,tr,n,a.seed+1)
     val_set = Windows(a.cache,va,n,a.seed+2)
-    fixed = (val_set.batch(a.batch).to(a.device)-mean)/std
+    fixed = (val_set.batch(max(4,min(16,a.batch))).to(a.device)-mean)/std
     step = 0
+    ck=None
     if a.resume:
         ck = torch.load(a.checkpoint,map_location=a.device,weights_only=True)
         if (ck["config"],ck["frames"],ck["cache"],ck["seed"],ck["batch"]) != (config,n,fingerprint,a.seed,a.batch):
             raise ValueError("Resume requires identical model, context, cache, seed and batch")
+        if ck.get("time_distribution","uniform")!=a.time_distribution: raise ValueError("Resume requires same --time-distribution")
+        if ck.get("ema_decay",a.ema_decay)!=a.ema_decay: raise ValueError("Resume requires same --ema-decay")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
         step = ck["step"]
@@ -627,9 +631,13 @@ def train(a):
         torch.set_rng_state(ck["torch_rng"].cpu())
         if a.device.startswith("cuda") and ck["cuda_rng"] is not None:
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
+    ema=EMA(model,a.ema_decay)
+    if ck is not None and "ema" in ck: ema.load_state_dict(ck["ema"])
+    del ck
     def checkpoint():
         save_checkpoint(a.checkpoint, dict(config=config,frames=n,cache=fingerprint,
             mean=mean.cpu(),std=std.cpu(),model=model.state_dict(),optimizer=opt.state_dict(),
+            ema=ema.state_dict(),ema_decay=a.ema_decay,time_distribution=a.time_distribution,
             sample_rate=SR,hop=HOP,dim=DIM,codec_hash=m["codec_hash"],
             step=step,seed=a.seed,batch=a.batch,window_rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
@@ -651,13 +659,14 @@ def train(a):
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type="cuda" if a.device.startswith("cuda") else "cpu",
                             dtype=torch.bfloat16, enabled=bf16):
-            loss = flow_loss(model,x)
+            loss = flow_loss(model,x,time_distribution=a.time_distribution)
         if not torch.isfinite(loss):
             raise RuntimeError("Nonfinite training loss")
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(),1.0,error_if_nonfinite=True)
         opt.step()
         step += 1
+        ema.update(model,step)
         eta=progress.report(step,a.every,last_save)
         if step==initial_step+1 or step%a.log_every==0 or eta is not None:
             monitor.scalars(step,**{"train/loss":loss.item(),"train/lr":opt.param_groups[0]["lr"]})
@@ -668,14 +677,20 @@ def train(a):
             model.eval()
             with torch.no_grad():
                 g = torch.Generator(device=a.device).manual_seed(a.seed+3)
-                v = flow_loss(model,fixed,g).item()
+                v = flow_loss(ema.model,fixed,g).item()
+                diagnostics=validate_flow(ema.model,fixed,a.seed+11)
             mem = torch.cuda.max_memory_allocated(a.device)/2**30 if a.device.startswith("cuda") else 0
             print(f"step={step} loss={loss.item():.5f} val={v:.5f} elapsed={(time.monotonic()-start)/60:.2f}min steps/s={(step-initial_step)/max(time.monotonic()-start,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
             checkpoint()
             append_log(a.checkpoint,dict(step=step,loss=loss.item(),val=v,elapsed_seconds=time.monotonic()-start,peak_vram_gib=mem))
             monitor.scalars(step,**{"validation/loss":v,"performance/peak_vram_gib":mem})
+            monitor.scalars(step,**{"flow_validation/"+k:v for k,v in diagnostics.items()})
+            print(f"EMA validation: noise .90={diagnostics['unconditional/t0.90']:.4f}; Gaussian baseline={diagnostics['gaussian_baseline/t0.90']:.4f}"+(f"; correct-vs-reversed prefix gain={diagnostics['prefix_gain/t0.90']:+.4f}" if "prefix_gain/t0.90" in diagnostics else ""),flush=True)
             if preview is not None:
-                z=(sample(model,n,a.preview_steps,a.seed+7,a.device)*std+mean).T.cpu().numpy()
+                xgen=sample(ema.model,n,a.preview_steps,a.seed+7,a.device)
+                monitor.scalars(step,**{"generated_latents/"+k:v for k,v in temporal_features(xgen[None],SR/HOP).items()})
+                monitor.scalars(step,**{"reference_latents/"+k:v for k,v in temporal_features(fixed,SR/HOP).items()})
+                z=(xgen*std+mean).T.cpu().numpy()
                 out=Path(a.checkpoint).parent/(Path(a.checkpoint).stem+"-samples")
                 generated=decode(preview,z)
                 write_audio(out/f"step-{step}.wav",generated)
@@ -688,7 +703,7 @@ def train(a):
 
 
 @torch.inference_mode()
-def sample(model,n,steps,seed,device,prefix=None):
+def sample(model,n,steps,seed,device,prefix=None,solver="euler"):
     g = torch.Generator(device=device).manual_seed(seed)
     x = torch.randn((1,n,model.dim),generator=g,device=device)
     known=None
@@ -699,23 +714,30 @@ def sample(model,n,steps,seed,device,prefix=None):
         known=torch.arange(n,device=device)[None,:]<prefix.shape[0]
         prefix=prefix.to(device)
         x[0,:len(prefix)]=prefix
+    if solver not in ("euler","heun"): raise ValueError("Unknown solver")
+    def velocity(v,t): return model(v,t,known) if known is not None else model(v,t)
     for i in range(steps,0,-1):
-        t = torch.full((1,),i/steps,device=device)
-        velocity=model(x,t,known) if known is not None else model(x,t)
-        x = x-velocity/steps
+        t=torch.full((1,),i/steps,device=device)
+        v=velocity(x,t)
+        proposal=x-v/steps
+        if prefix is not None: proposal[0,:len(prefix)]=prefix
+        if solver=="heun":
+            v2=velocity(proposal,torch.full_like(t,(i-1)/steps))
+            x=x-(v+v2)/(2*steps)
+        else: x=proposal
         if prefix is not None: x[0,:len(prefix)]=prefix
     return x[0]
 
 
 @torch.inference_mode()
-def sample_session(model,context,total,overlap,steps,seed,device):
-    if total<=context: return sample(model,context,steps,seed,device)[:total]
+def sample_session(model,context,total,overlap,steps,seed,device,solver="euler"):
+    if total<=context: return sample(model,context,steps,seed,device,solver=solver)[:total]
     if not model.conditional: raise ValueError("Long generation requires a prefix-conditioned prior; retrain prior only")
     if not 0<overlap<context or overlap%model.patch: raise ValueError("Invalid continuation overlap")
-    first=sample(model,context,steps,seed,device)
+    first=sample(model,context,steps,seed,device,solver=solver)
     parts=[first]; length=context; previous=first; i=1
     while length<total:
-        current=sample(model,context,steps,seed+i,device,previous[-overlap:])
+        current=sample(model,context,steps,seed+i,device,previous[-overlap:],solver=solver)
         fresh=current[overlap:]
         parts.append(fresh);length+=len(fresh);previous=current;i+=1
         print(f"Generated {min(length,total)}/{total} latent frames",flush=True)
@@ -729,12 +751,13 @@ def generate(a):
     if ck["step"] < 1:
         raise ValueError("Checkpoint has no training updates")
     model = Prior(**ck["config"]).to(a.device)
-    model.load_state_dict(ck["model"])
+    using_ema="ema" in ck and not a.raw_weights
+    model.load_state_dict(ck["ema"] if using_ema else ck["model"])
     model.eval()
     context=ck["frames"]
     total=frames(a.seconds) if a.seconds is not None else context
     overlap=max(model.patch,min(context-model.patch,round(a.overlap*SR/HOP/model.patch)*model.patch))
-    x=sample_session(model,context,total,overlap,a.steps,a.seed,a.device)
+    x=sample_session(model,context,total,overlap,a.steps,a.seed,a.device,solver=a.solver)
     z=(x*ck["std"]+ck["mean"]).T.cpu().numpy()
     del model,ck
     if not np.isfinite(z).all():
@@ -747,7 +770,7 @@ def generate(a):
     write_audio(p,y)
     np.save(p.with_suffix(".latents.npy"),z)
     atomic_json(p.with_suffix(".json"),dict(codec="rave-offline-v1",codec_hash=file_hash(a.codec),hop=HOP,sample_rate=SR,
-        seconds=len(y)/SR,seed=a.seed,sampling_steps=a.steps,context_frames=context,continuation_overlap_frames=overlap if total>context else 0,checkpoint=str(Path(a.checkpoint).resolve()),
+        seconds=len(y)/SR,seed=a.seed,sampling_steps=a.steps,solver=a.solver,ema_weights=using_ema,context_frames=context,continuation_overlap_frames=overlap if total>context else 0,checkpoint=str(Path(a.checkpoint).resolve()),
         latent_file=p.with_suffix(".latents.npy").name))
 
 
@@ -888,7 +911,7 @@ def main():
     q = command("train",train)
     q.add_argument("cache"); q.add_argument("checkpoint")
     q.add_argument("--seconds",type=positive,default=60)
-    q.add_argument("--steps",type=integer,default=1000)
+    q.add_argument("--steps",type=integer,default=100000)
     q.add_argument("--minutes",type=positive,default=30)
     q.add_argument("--width",type=integer,default=128)
     q.add_argument("--layers",type=integer,default=4)
@@ -896,6 +919,8 @@ def main():
     q.add_argument("--codec",help="Exact codec checkpoint; enables periodic generated audio previews")
     q.add_argument("--preview-steps",type=integer,default=16)
     q.add_argument("--unconditional",action="store_true",help="Disable prefix conditioning for baseline comparison")
+    q.add_argument("--time-distribution",choices=["uniform","logit-normal"],default="uniform")
+    q.add_argument("--ema-decay",type=float,default=.999)
     q.add_argument("--batch",type=integer,default=4)
     q.add_argument("--lr",type=positive,default=3e-4)
     q.add_argument("--every",type=integer,default=100)
@@ -910,6 +935,8 @@ def main():
     q.add_argument("--seconds",type=positive)
     q.add_argument("--steps",type=integer,default=32)
     q.add_argument("--overlap",type=positive,default=20,help="Known prefix seconds for long continuation")
+    q.add_argument("--solver",choices=["euler","heun"],default="euler")
+    q.add_argument("--raw-weights",action="store_true",help="Use non-averaged prior weights for comparison")
     q.add_argument("--seed",type=int,default=42)
     q = command("listen",listen,False)
     q.add_argument("audio"); q.add_argument("--port",type=integer,default=8765)
@@ -918,6 +945,7 @@ def main():
     q.add_argument("--score",type=int,choices=[-1,0,1,2,3],default=1)
     a = p.parse_args()
     if a.command=="train-codec" and not 0<=a.degrade_prob<=1: p.error("--degrade-prob must be 0..1")
+    if a.command=="train" and not 0<=a.ema_decay<1: p.error("--ema-decay must be in [0,1)")
     if a.command == "train" and a.width % 32:
         p.error("--width must be a multiple of 32")
     if getattr(a,"device","cpu").startswith("cuda") and not torch.cuda.is_available():

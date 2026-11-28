@@ -12,8 +12,42 @@ from unittest.mock import patch
 from progress import Progress, duration
 from monitor import Monitor
 from listener import record_event
+from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_prior_ema_and_validation(self):
+        torch.manual_seed(7)
+        m=Prior(32,1,8,4,conditional=True)
+        ema=EMA(m,.9)
+        original=next(ema.model.parameters()).clone()
+        with torch.no_grad(): next(m.parameters()).add_(1.)
+        ema.update(m,100)
+        self.assertTrue(torch.allclose(next(ema.model.parameters()),original+.1,atol=1e-6))
+        x=torch.randn(4,32,8)
+        a=validate_flow(ema.model,x,7);b=validate_flow(ema.model,x,7)
+        self.assertEqual(a,b)
+        self.assertIn("prefix_gain/t0.90",a)
+        self.assertTrue(np.isfinite(list(a.values())).all())
+        self.assertIn("correlation_0.1s",temporal_features(x,23.4375))
+        z=sample(ema.model,32,3,42,"cpu",x[0,:8],solver="heun")
+        self.assertTrue(torch.equal(z[:8],x[0,:8]))
+        self.assertTrue(torch.isfinite(z).all())
+        self.assertTrue(((flow_times(100,"cpu",distribution="logit-normal")>=0)&(flow_times(100,"cpu",distribution="logit-normal")<=1)).all())
+
+    def test_prior_learns_simple_distribution(self):
+        torch.manual_seed(123)
+        m=Prior(32,1,4,2,conditional=True)
+        opt=torch.optim.AdamW(m.parameters(),lr=.002)
+        # Independent noise, same deliberately simple smooth latent process.
+        t=torch.linspace(0,2*torch.pi,16)[None,:,None]
+        x=torch.sin(t+torch.arange(4)[None,None,:]).expand(8,-1,-1).contiguous()
+        initial=validate_flow(m.eval(),x,77)["unconditional/t0.90"]
+        m.train()
+        for _ in range(120):
+            opt.zero_grad();loss=flow_loss(m,x);loss.backward();opt.step()
+        after=validate_flow(m.eval(),x,77)["unconditional/t0.90"]
+        self.assertLess(after,initial*.7)
+
     def test_ffmpeg_early_close(self):
         # Reproduce reconstruction / capped ingestion: read just one short
         # chunk from a file much bigger than the stdout pipe buffer.
