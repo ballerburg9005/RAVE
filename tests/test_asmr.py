@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import soundfile as sf
-from asmr import main, Prior, flow_loss, sample, sample_session
+from asmr import main, Prior, flow_loss, sample, sample_session, audio_chunks, geometry
 from codec import Codec, AudioLoss
 from artifacts import profile, opus_roundtrip
 from unittest.mock import patch
@@ -14,6 +14,18 @@ from monitor import Monitor
 from listener import record_event
 
 class Tests(unittest.TestCase):
+    def test_ffmpeg_early_close(self):
+        # Reproduce reconstruction / capped ingestion: read just one short
+        # chunk from a file much bigger than the stdout pipe buffer.
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"long.wav"
+            sf.write(path,np.zeros((12000*20,2),np.float32),12000,subtype="FLOAT")
+            geometry(12000,512,32)
+            chunks=audio_chunks(path,512)
+            x,_=next(chunks)
+            self.assertEqual(x.shape,(2,512))
+            chunks.close()
+
     def test_listener_events(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/"session.jsonl"

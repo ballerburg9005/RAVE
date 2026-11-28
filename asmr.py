@@ -89,9 +89,13 @@ def audio_chunks(path, size, allow_mono=False):
             if p.wait():
                 raise RuntimeError(f"FFmpeg failed: {path}")
         finally:
+            # The consumer may deliberately read only a prefix. Close the pipe
+            # before waiting: FFmpeg can otherwise block trying to flush PCM
+            # into a full pipe during graceful SIGTERM shutdown.
+            p.stdout.close()
             if p.poll() is None:
-                p.terminate()
-                p.wait()
+                p.kill()
+            p.wait(timeout=5)
 
 
 @torch.inference_mode()
