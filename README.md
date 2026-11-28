@@ -13,22 +13,23 @@ source .venv/bin/activate
 pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 # Install ffmpeg/ffprobe using your system package manager.
-python asmr.py --help
+python asmr.py doctor --device cuda
 ```
 
 ## First 12 kHz experiment
 
 ```sh
-python asmr.py ingest ~/ASMR pcm12 --rate 12000 --limit 12
+python asmr.py ingest ~/ASMR pcm12 --rate 12000 --limit 12 --max-file-minutes 10
+python asmr.py doctor --cache pcm12
 python asmr.py train-codec pcm12 runs/codec12.pt --minutes 180 --steps 100000
 python asmr.py reconstruct example.webm recon.wav --codec runs/codec12.pt --seconds 30
 python asmr.py prepare pcm12 lat12 --codec runs/codec12.pt
-python asmr.py train lat12 runs/prior12.pt --seconds 60 --minutes 90 --steps 100000
+python asmr.py train lat12 runs/prior12.pt --seconds 60 --minutes 90 --steps 100000 --codec runs/codec12.pt
 python asmr.py generate runs/prior12.pt generated.wav --codec runs/codec12.pt --seconds 60
 python asmr.py mark generated.wav 18.5 --score 1
 ```
 
-Use real stereo files you have permission to process. Preview uses 12 kHz stereo (6 kHz Nyquist). Use separate PCM, latent and checkpoint paths for 24/48 kHz experiments. Ingest caches contiguous 120-second chunks, original channel relationship preserved; FFmpeg handles resampling. The codec saves held-out reference/reconstruction samples in runs/codec12-samples/ at first step and every 500 updates or ten minutes. Inspect those before training the prior. --resume on either training command continues until the total --steps or new --minutes budget; do not change model/corpus geometry. Checkpoints are atomic. Codec validation split by recording is persisted and reused by the prior; no held-out recording may enter prior training. Latent cache and prior bind to the exact codec checkpoint file hash; do not overwrite that codec after preparing latents.
+Use real stereo files you have permission to process. Preview uses 12 kHz stereo (6 kHz Nyquist). Use separate PCM, latent and checkpoint paths for 24/48 kHz experiments. Ingest caches contiguous 120-second chunks, original channel relationship preserved; FFmpeg handles resampling. The codec saves held-out reference/reconstruction samples in runs/codec12-samples/ at first step and every 500 updates or five minutes. Inspect those before training the prior. --resume on either training command continues until the total --steps or new --minutes budget; do not change model/corpus geometry. Checkpoints are atomic. Codec validation split by recording is persisted and reused by the prior; no held-out recording may enter prior training. Latent cache and prior bind to the exact codec checkpoint file hash; do not overwrite that codec after preparing latents.
 
 ## Exact architecture
 - PQMF: 16 bands per channel, original RAVE polyphase filter implementation; 32 input channels.
@@ -50,3 +51,7 @@ python asmr.py train-codec pcm12 runs/codec12-robust.pt --degraded degraded12 --
 ```
 
 Profiles include source codec metadata, relative band energy, 95/99% spectral rolloff, stereo correlation, level difference, peak and clipping fraction. Rolloff is not a validated codec-cutoff detector. Inspect 48 kHz ingest for upper-band details. Optional augmentation caches aligned stereo Opus round trips, then uses degraded input and original PCM target for 35% of crops. It teaches robustness to additional compression, not proven removal of existing YouTube artifacts. Use the cleanest sources available. Compare against unchanged baseline; no blind denoising. AAC/MP3-specific restoration, clean targets and source-bandwidth-aware losses remain outstanding. Extra disk cache; no codec subprocesses in training loop.
+
+## Training safety and diagnostics
+
+Run doctor before starting a long job. It performs actual forward/backward/optimizer updates with the selected codec and prior geometry, reports CUDA/BF16, throughput, peak memory and (with --cache) verifies the corpus can support the requested context in both train and holdout. Synthetic speed excludes data I/O and checkpointing. Use matching flags if changing dimensions. CUDA is the default; CPU requires explicit --device cpu. Both trainers refuse accidental checkpoint overwrite and accept Ctrl-C once to stop and save after the current update. Metrics are appended to checkpoint-name.metrics.jsonl. Prior --codec enables generated audio previews in prior-name-samples; omit to avoid decoder overhead. Ingest --max-file-minutes caps duration per recording for initial tests; omit for full corpus. These are engineering checks, not audio quality or GPU speed guarantees.

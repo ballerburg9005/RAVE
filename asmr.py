@@ -6,6 +6,10 @@ import math
 import random
 import subprocess
 import time
+import shutil
+import sys
+import signal
+import platform
 from pathlib import Path
 
 import numpy as np
@@ -116,6 +120,7 @@ def write_audio(path, x):
 
 
 def atomic_json(path, data):
+    path.parent.mkdir(parents=True,exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2))
     tmp.replace(path)
@@ -146,18 +151,32 @@ def ingest(a):
     random.Random(a.seed).shuffle(paths)
     entries,accepted=[],0
     size=round(a.chunk_seconds*SR)
+    if size<SR: raise ValueError("Chunk duration must be at least one second")
+    if a.max_file_minutes: size=min(size,round(a.max_file_minutes*60*SR))
+    available=shutil.disk_usage(out).free
+    print(f"Free disk: {available/2**30:.1f} GiB; PCM cost {SR*8*3600/2**30:.3f} GiB per audio hour",flush=True)
     for path in paths:
         if a.limit and accepted>=a.limit: break
         source=str(path.relative_to(root))
         key=hashlib.sha256(source.encode()).hexdigest()[:20]
         staged=[]
         try:
-            for i,(x,meta) in enumerate(audio_chunks(path,size,a.allow_mono)):
-                if x.shape[-1]<SR: continue
-                if not torch.isfinite(x).all(): raise ValueError("Nonfinite audio")
-                name=f"{key}-{i:05d}.npy"
-                np.save(out/name,x.numpy())
-                staged.append(dict(file=name,source=source,offset_samples=i*size,frames=x.shape[-1],audio=meta,profile=profile(x.numpy(),SR)))
+            chunks=audio_chunks(path,size,a.allow_mono)
+            try:
+                for i,(x,meta) in enumerate(chunks):
+                    if a.max_file_minutes:
+                        remaining=round(a.max_file_minutes*60*SR)-i*size
+                        if remaining<=0: break
+                        x=x[:,:remaining]
+                    if x.shape[-1]<SR: continue
+                    if not torch.isfinite(x).all(): raise ValueError("Nonfinite audio")
+                    name=f"{key}-{i:05d}.npy"
+                    q=profile(x.numpy(),SR)
+                    np.save(out/name,x.numpy())
+                    staged.append(dict(file=name,source=source,offset_samples=i*size,frames=x.shape[-1],audio=meta,profile=q))
+                    if a.max_file_minutes and (i*size+x.shape[-1])>=round(a.max_file_minutes*60*SR): break
+            finally:
+                chunks.close()
         except (ValueError,subprocess.CalledProcessError,RuntimeError) as e:
             for row in staged: (out/row["file"]).unlink()
             print(f"Skipped {source}: {e}",flush=True)
@@ -206,7 +225,106 @@ def degrade(a):
         sample_rate=m["sample_rate"],codec="libopus",seed=a.seed))
 
 
+def check_checkpoint(a):
+    exists=Path(a.checkpoint).exists()
+    if exists and not a.resume:
+        raise ValueError("Checkpoint already exists: use --resume or a new filename")
+    if a.resume and not exists:
+        raise ValueError("--resume requires an existing checkpoint")
+
+
+def append_log(path,data):
+    path=Path(path).with_suffix(".metrics.jsonl")
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with path.open("a") as f: f.write(json.dumps(data,allow_nan=False)+"\n")
+
+
+def stop_handler():
+    # Finish current optimizer update, then save. Second Ctrl-C interrupts.
+    stop=[False]
+    previous=signal.getsignal(signal.SIGINT)
+    def handler(sig,frame):
+        if stop[0]: raise KeyboardInterrupt
+        stop[0]=True
+        print("Stopping after current update and saving checkpoint...",flush=True)
+    signal.signal(signal.SIGINT,handler)
+    return stop,previous
+
+
+def doctor(a):
+    from codec import RATIOS
+    print(f"Python {platform.python_version()} | PyTorch {torch.__version__} | CUDA build {torch.version.cuda}")
+    for exe in ("ffmpeg","ffprobe"):
+        if not shutil.which(exe): raise RuntimeError(f"{exe} missing from PATH")
+        print(subprocess.check_output([exe,"-version"],text=True).splitlines()[0])
+    if a.device.startswith("cuda"):
+        if not torch.cuda.is_available(): raise RuntimeError("CUDA unavailable: install a CUDA-enabled PyTorch wheel and check driver")
+        p=torch.cuda.get_device_properties(a.device)
+        print(f"GPU: {p.name}, {p.total_memory/2**30:.2f} GiB, BF16={torch.cuda.is_bf16_supported()}")
+    else:
+        print("CPU diagnostic only; not a GPU training-speed test")
+    torch.manual_seed(42)
+    torch.set_float32_matmul_precision("high")
+    ae=Codec(sr=a.rate,width=a.width,dim=a.dim,depth=a.depth).to(a.device)
+    geometry(ae.sr,ae.hop,ae.dim)
+    n=frames(a.crop)*HOP
+    # Distinct stereo signals with transients, not an ASMR quality benchmark.
+    x=torch.randn(a.batch,2,n,device=a.device)*.03
+    lossfn=AudioLoss(SR).to(a.device)
+    opt=torch.optim.AdamW(ae.parameters(),lr=3e-4)
+    bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
+    def sync():
+        if a.device.startswith("cuda"): torch.cuda.synchronize(a.device)
+    def codec_step():
+        opt.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
+            y,kl=ae(x)
+        loss=lossfn(x,y)+1e-4*kl
+        if y.shape!=x.shape or not torch.isfinite(loss): raise RuntimeError("Codec shape/finite check failed")
+        loss.backward()
+        nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
+        opt.step()
+    for _ in range(2): codec_step()
+    sync();start=time.monotonic()
+    for _ in range(a.steps): codec_step()
+    sync();rate=a.steps/max(time.monotonic()-start,1e-6)
+    print(f"Codec: {sum(p.numel() for p in ae.parameters()):,} params; {rate:.2f} synthetic steps/s; estimated {rate*10800:,.0f} updates in 3h (excludes data/checkpoints)")
+    del ae,opt,lossfn,x
+    model=Prior(a.prior_width,a.prior_layers,DIM,a.patch).to(a.device)
+    n=math.ceil(frames(a.context)/a.patch)*a.patch
+    x=torch.randn(a.prior_batch,n,DIM,device=a.device)
+    opt=torch.optim.AdamW(model.parameters(),lr=3e-4)
+    def prior_step():
+        opt.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
+            loss=flow_loss(model,x)
+        if not torch.isfinite(loss): raise RuntimeError("Prior finite check failed")
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(),1,error_if_nonfinite=True)
+        opt.step()
+    for _ in range(2): prior_step()
+    sync();start=time.monotonic()
+    for _ in range(a.steps): prior_step()
+    sync();rate=a.steps/max(time.monotonic()-start,1e-6)
+    print(f"Prior: {sum(p.numel() for p in model.parameters()):,} params; {n} frames; {n//a.patch} tokens; {rate:.2f} synthetic steps/s; estimated {rate*5400:,.0f} updates in 90min")
+    if a.device.startswith("cuda"): print(f"Peak allocated VRAM: {torch.cuda.max_memory_allocated(a.device)/2**30:.2f} GiB")
+    if a.cache:
+        m,_=manifest(a.cache,"pcm-v1")
+        if m["sample_rate"]!=a.rate: raise ValueError("Cache rate differs from --rate")
+        tr,va=split_entries(m["entries"],math.ceil(a.crop*SR/HOP)*HOP,42)
+        holdout={r["source"] for r in va}
+        # prior needs patch-aligned windows within individual cached chunks.
+        need=math.ceil(frames(a.context)/a.patch)*a.patch*HOP
+        pt,pv=split_entries(m["entries"],need,42,holdout)
+        for row in m["entries"]:
+            x=np.load(Path(a.cache)/row["file"],mmap_mode="r")
+            if x.shape!=(2,row["frames"]): raise ValueError("Invalid PCM shape: "+row["file"])
+        print(f"Corpus: {sum(r['frames'] for r in m['entries'])/SR/3600:.2f} hours; {len({r['source'] for r in pt})} train / {len({r['source'] for r in pv})} held-out recordings usable for prior")
+    print("Preflight passed. This measures engineering throughput, not ASMR quality.")
+
+
 def train_codec(a):
+    check_checkpoint(a)
     start=time.monotonic()
     torch.manual_seed(a.seed)
     torch.set_float32_matmul_precision("high")
@@ -246,7 +364,8 @@ def train_codec(a):
     out=Path(a.checkpoint).parent/(Path(a.checkpoint).stem+"-samples")
     last_save=time.monotonic()
     initial_step=step
-    while step<a.steps and time.monotonic()-start<a.minutes*60:
+    stop,previous=stop_handler()
+    while not stop[0] and step<a.steps and time.monotonic()-start<a.minutes*60:
         ae.train()
         x,inp=train_set.paired_batch(a.batch,a.degraded,a.degrade_prob)
         x=x.transpose(1,2).contiguous().to(a.device)
@@ -260,7 +379,7 @@ def train_codec(a):
         loss.backward()
         nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
         opt.step();step+=1
-        if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=600:
+        if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=300:
             ae.eval()
             with torch.no_grad():
                 y,_=ae(fixed)
@@ -269,10 +388,13 @@ def train_codec(a):
             mem=torch.cuda.max_memory_allocated(a.device)/2**30 if a.device.startswith("cuda") else 0
             print(f"step={step} recon={recon.item():.4f} kl={kl.item():.4f} val={val:.4f} steps/s={(step-initial_step)/max(elapsed,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
             checkpoint()
+            append_log(a.checkpoint,dict(step=step,recon=recon.item(),kl=kl.item(),val=val,elapsed_seconds=elapsed,steps_per_second=(step-initial_step)/max(elapsed,.001),peak_vram_gib=mem))
             write_audio(out/"reference.wav",fixed[0].T.cpu().numpy())
             write_audio(out/f"step-{step}.wav",y[0].T.cpu().numpy())
             last_save=time.monotonic()
     checkpoint()
+    signal.signal(signal.SIGINT,previous)
+    print(f"Saved {a.checkpoint} at step {step}",flush=True)
 
 
 def prepare(a):
@@ -407,6 +529,7 @@ def save_checkpoint(path, data):
 
 
 def train(a):
+    check_checkpoint(a)
     start = time.monotonic()
     torch.manual_seed(a.seed)
     torch.set_float32_matmul_precision("high")
@@ -442,11 +565,16 @@ def train(a):
             sample_rate=SR,hop=HOP,dim=DIM,codec_hash=m["codec_hash"],
             step=step,seed=a.seed,batch=a.batch,window_rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
+    preview=None
+    if a.codec:
+        if file_hash(a.codec)!=m["codec_hash"]: raise ValueError("Preview codec does not match cached latents")
+        preview=load_codec(a.codec,a.device)
     print(f"Train/validation recordings: {len({r['source'] for r in tr})}/{len({r['source'] for r in va})}; context={n*HOP/SR:.2f}s; parameters={sum(p.numel() for p in model.parameters()):,}",flush=True)
     bf16 = a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
     initial_step=step
     last_save=time.monotonic()
-    while step < a.steps and (time.monotonic()-start) < a.minutes*60:
+    stop,previous=stop_handler()
+    while not stop[0] and step < a.steps and (time.monotonic()-start) < a.minutes*60:
         model.train()
         x = (train_set.batch(a.batch).to(a.device)-mean)/std
         opt.zero_grad(set_to_none=True)
@@ -459,7 +587,7 @@ def train(a):
         nn.utils.clip_grad_norm_(model.parameters(),1.0,error_if_nonfinite=True)
         opt.step()
         step += 1
-        if step == initial_step+1 or step % a.every == 0 or time.monotonic()-last_save>=600:
+        if step == initial_step+1 or step % a.every == 0 or time.monotonic()-last_save>=300:
             model.eval()
             with torch.no_grad():
                 g = torch.Generator(device=a.device).manual_seed(a.seed+3)
@@ -467,8 +595,14 @@ def train(a):
             mem = torch.cuda.max_memory_allocated(a.device)/2**30 if a.device.startswith("cuda") else 0
             print(f"step={step} loss={loss.item():.5f} val={v:.5f} elapsed={(time.monotonic()-start)/60:.2f}min steps/s={(step-initial_step)/max(time.monotonic()-start,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
             checkpoint()
+            append_log(a.checkpoint,dict(step=step,loss=loss.item(),val=v,elapsed_seconds=time.monotonic()-start,peak_vram_gib=mem))
+            if preview is not None:
+                z=(sample(model,n,a.preview_steps,a.seed+7,a.device)*std+mean).T.cpu().numpy()
+                out=Path(a.checkpoint).parent/(Path(a.checkpoint).stem+"-samples")
+                write_audio(out/f"step-{step}.wav",decode(preview,z))
             last_save=time.monotonic()
     checkpoint()
+    signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
 
 
@@ -541,8 +675,22 @@ def main():
         q = sub.add_parser(name)
         q.set_defaults(fn=fn)
         if device:
-            q.add_argument("--device",default="cuda" if torch.cuda.is_available() else "cpu")
+            q.add_argument("--device",default="cuda")
         return q
+    q = command("doctor",doctor)
+    q.add_argument("--rate",type=int,choices=[12000,24000,48000],default=12000)
+    q.add_argument("--width",type=integer,default=16)
+    q.add_argument("--dim",type=integer,default=32)
+    q.add_argument("--depth",type=int,choices=[1,2,3],default=2)
+    q.add_argument("--batch",type=integer,default=8)
+    q.add_argument("--crop",type=positive,default=1.3)
+    q.add_argument("--context",type=positive,default=60)
+    q.add_argument("--prior-width",type=integer,default=128)
+    q.add_argument("--prior-layers",type=integer,default=4)
+    q.add_argument("--prior-batch",type=integer,default=4)
+    q.add_argument("--patch",type=integer,default=4)
+    q.add_argument("--steps",type=integer,default=10)
+    q.add_argument("--cache")
     q = command("reconstruct",reconstruct)
     q.add_argument("input"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,default=30)
@@ -552,6 +700,7 @@ def main():
     q.add_argument("--rate",type=int,choices=[12000,24000,48000],default=12000)
     q.add_argument("--chunk-seconds",type=positive,default=120)
     q.add_argument("--limit",type=integer)
+    q.add_argument("--max-file-minutes",type=positive,help="Cap source duration for cheap experiments")
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--allow-mono",action="store_true")
     q = command("analyze",analyze,False)
@@ -588,6 +737,8 @@ def main():
     q.add_argument("--width",type=integer,default=128)
     q.add_argument("--layers",type=integer,default=4)
     q.add_argument("--patch",type=integer,default=4)
+    q.add_argument("--codec",help="Exact codec checkpoint; enables periodic generated audio previews")
+    q.add_argument("--preview-steps",type=integer,default=16)
     q.add_argument("--batch",type=integer,default=4)
     q.add_argument("--lr",type=positive,default=3e-4)
     q.add_argument("--every",type=integer,default=100)
@@ -605,6 +756,8 @@ def main():
     if a.command=="train-codec" and not 0<=a.degrade_prob<=1: p.error("--degrade-prob must be 0..1")
     if a.command == "train" and a.width % 32:
         p.error("--width must be a multiple of 32")
+    if getattr(a,"device","cpu").startswith("cuda") and not torch.cuda.is_available():
+        p.error("CUDA unavailable; fix PyTorch CUDA installation or explicitly pass --device cpu")
     a.fn(a)
 
 
