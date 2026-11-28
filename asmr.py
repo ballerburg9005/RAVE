@@ -185,6 +185,7 @@ def train_codec(a):
     geometry(ae.sr,ae.hop,ae.dim)
     n=frames(a.seconds)*HOP
     tr,va=split_entries(m["entries"],n,a.seed)
+    holdout=sorted({r["source"] for r in va})
     train_set=Windows(a.cache,tr,n,a.seed+1)
     val_set=Windows(a.cache,va,n,a.seed+2)
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
@@ -202,7 +203,7 @@ def train_codec(a):
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
     def checkpoint():
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",config=config,cache=fingerprint,seed=a.seed,
-            crop=n,batch=a.batch,beta=a.beta,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
+            crop=n,batch=a.batch,beta=a.beta,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     print(f"Codec: {config}; hop={HOP}; crop={n/SR:.3f}s; parameters={sum(p.numel() for p in ae.parameters()):,}; files={len({r['source'] for r in tr})}/{len({r['source'] for r in va})}",flush=True)
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
@@ -239,7 +240,9 @@ def train_codec(a):
 
 def prepare(a):
     ae=load_codec(a.codec,a.device)
-    m,_=manifest(a.input,"pcm-v1")
+    m,fingerprint=manifest(a.input,"pcm-v1")
+    ck=torch.load(a.codec,map_location="cpu",weights_only=True)
+    if ck["cache"]!=fingerprint: raise ValueError("Codec must be trained on this PCM cache to preserve held-out split")
     if m["sample_rate"]!=SR: raise ValueError("PCM rate does not match codec")
     out=Path(a.cache)
     if out.exists() and any(out.iterdir()): raise ValueError("Use new empty latent cache")
@@ -263,7 +266,7 @@ def prepare(a):
         rows.append(dict(row,frames=n))
     if not rows: raise ValueError("No eligible latents")
     atomic_json(out/"manifest.json",dict(kind="latent-v1",sample_rate=SR,hop=HOP,dim=DIM,
-        codec_hash=file_hash(a.codec),entries=rows))
+        codec_hash=file_hash(a.codec),holdout=ck["holdout"],entries=rows))
 
 
 def read_cache(cache):
@@ -272,15 +275,17 @@ def read_cache(cache):
     return m,fingerprint
 
 
-def split_entries(entries, n, seed):
+def split_entries(entries, n, seed, holdout=None):
     eligible = [r for r in entries if r["frames"] >= n]
-    sources = sorted({r["source"] for r in eligible})
-    if len(sources) < 2:
-        raise ValueError("Need at least two independent recordings long enough for this context")
-    random.Random(seed).shuffle(sources)
-    holdout = set(sources[:max(1, round(len(sources)*0.15))])
-    return ([r for r in eligible if r["source"] not in holdout],
-            [r for r in eligible if r["source"] in holdout])
+    if holdout is None:
+        sources=sorted({r["source"] for r in eligible})
+        if len(sources)<2: raise ValueError("Need two independent recordings long enough for context")
+        random.Random(seed).shuffle(sources)
+        holdout=set(sources[:max(1,round(len(sources)*.15))])
+    train=[r for r in eligible if r["source"] not in holdout]
+    val=[r for r in eligible if r["source"] in holdout]
+    if not train or not val: raise ValueError("No eligible train or held-out recordings at requested context; shorten context or expand corpus")
+    return train,val
 
 
 def stats(cache, rows):
@@ -364,7 +369,7 @@ def train(a):
     m, fingerprint = read_cache(a.cache)
     rows=m["entries"]
     n = math.ceil(frames(a.seconds)/a.patch)*a.patch
-    tr, va = split_entries(rows,n,a.seed)
+    tr, va = split_entries(rows,n,a.seed,set(m["holdout"]))
     mean,std = stats(a.cache,tr)
     mean,std = mean.to(a.device),std.to(a.device)
     config = dict(width=a.width,layers=a.layers,dim=DIM,patch=a.patch)
@@ -393,6 +398,8 @@ def train(a):
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     print(f"Train/validation recordings: {len({r['source'] for r in tr})}/{len({r['source'] for r in va})}; context={n*HOP/SR:.2f}s; parameters={sum(p.numel() for p in model.parameters()):,}",flush=True)
     bf16 = a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
+    initial_step=step
+    last_save=time.monotonic()
     while step < a.steps and (time.monotonic()-start) < a.minutes*60:
         model.train()
         x = (train_set.batch(a.batch).to(a.device)-mean)/std
@@ -406,14 +413,15 @@ def train(a):
         nn.utils.clip_grad_norm_(model.parameters(),1.0,error_if_nonfinite=True)
         opt.step()
         step += 1
-        if step == 1 or step % a.every == 0:
+        if step == initial_step+1 or step % a.every == 0 or time.monotonic()-last_save>=600:
             model.eval()
             with torch.no_grad():
                 g = torch.Generator(device=a.device).manual_seed(a.seed+3)
                 v = flow_loss(model,fixed,g).item()
             mem = torch.cuda.max_memory_allocated(a.device)/2**30 if a.device.startswith("cuda") else 0
-            print(f"step={step} loss={loss.item():.5f} val={v:.5f} elapsed={(time.monotonic()-start)/60:.2f}min peakVRAM={mem:.2f}GiB",flush=True)
+            print(f"step={step} loss={loss.item():.5f} val={v:.5f} elapsed={(time.monotonic()-start)/60:.2f}min steps/s={(step-initial_step)/max(time.monotonic()-start,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
             checkpoint()
+            last_save=time.monotonic()
     checkpoint()
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
 
@@ -444,7 +452,7 @@ def generate(a):
     del model,ck
     if not np.isfinite(z).all():
         raise RuntimeError("Nonfinite generated latents")
-    ae = load_codec(a.device)
+    ae = load_codec(a.codec,a.device)
     y = decode(ae,z)
     if a.seconds is not None:
         y = y[:round(a.seconds*SR)]
