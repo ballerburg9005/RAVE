@@ -15,7 +15,8 @@ BRANCH = "refs/heads/training-report"
 MAX_RUNS = 24
 MAX_POINTS = 300
 AUDIO_BRANCH = "refs/heads/training-audio"
-MAX_AUDIO_BYTES = 12*1024*1024
+MAX_AUDIO_BYTES = 16*1024*1024
+PREVIEW_SECONDS = (3,6,12)
 MAX_PAIRS = 3
 SCALARS = {
     "step","recon","kl","val","loss","elapsed_seconds","steps_per_second",
@@ -77,9 +78,10 @@ def pair_paths(folder):
             ref=(folder/c["reference"]).resolve();rec=(folder/c["reconstruction"]).resolve()
             if ref.is_relative_to(folder.resolve()) and rec.is_relative_to(folder.resolve()) and ref.is_file() and rec.is_file():
                 out.append((ref,rec,c.get("kind"),p.get("step")))
-        # Prefer fresh excerpts, but also include a fixed comparison.
+        # New panels already have order 3s anchor, 6s fresh, 12s fresh.
+        if len(out)<=MAX_PAIRS: return out
         fresh=[v for v in out if v[2]=="rotating"];fixed=[v for v in out if v[2]=="anchors"]
-        return (fresh[:2]+fixed[:1]+fresh[2:]+fixed[1:])[:MAX_PAIRS]
+        return (fixed[:1]+fresh[:2]+fixed[1:]+fresh[2:])[:MAX_PAIRS]
     # Running jobs on previous versions: use newest complete shared step.
     groups=sorted((folder/"diverse").glob("clip-*"))
     steps=[{int(x.stem[5:]) for x in g.glob("step-*.wav") if x.stem[5:].isdigit()} for g in groups if (g/"reference.wav").is_file()]
@@ -103,13 +105,14 @@ def audio_snapshot(root):
                 x,sr=sf.read(ref,frames=20*48000,always_2d=True,dtype="float32")
                 y,rate=sf.read(rec,frames=20*48000,always_2d=True,dtype="float32")
                 if sr!=rate or x.shape!=y.shape or x.shape[1]!=2 or sr not in (12000,24000,48000): continue
-                x=x[:20*sr];y=y[:20*sr]
+                seconds=PREVIEW_SECONDS[i]
+                x=x[:seconds*sr];y=y[:seconds*sr]
                 if not len(x) or not np.isfinite(x).all() or not np.isfinite(y).all(): continue
                 tag=f"clip-{i+1:02d}"
                 blobs={}
-                # Preserve native rate and float samples. Allocate equal space
-                # to all pairs, rather than dropping later pairs at HQ rates.
-                max_frames=(MAX_AUDIO_BYTES//(2*MAX_PAIRS)-256)//8
+                # 3+6+12 seconds of paired native 48kHz float stereo WAV
+                # is under 16 MiB, including headers.
+                max_frames=seconds*sr
                 for label,z in (("reference",x),("reconstruction",y)):
                     buf=io.BytesIO();sf.write(buf,z[:max_frames],sr,format="WAV",subtype="FLOAT")
                     blobs[f"{tag}.{label}.wav"]=buf.getvalue()

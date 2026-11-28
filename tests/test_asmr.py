@@ -17,6 +17,25 @@ from refinement import MultiScaleCritic, refine_update
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_preview_schedule(self):
+        from types import SimpleNamespace
+        import asmr
+        with tempfile.TemporaryDirectory() as d:
+            rows=[]
+            for i in range(3):
+                name=f"{i}.npy"
+                np.save(Path(d)/name,np.random.default_rng(i).normal(0,.03,(2,13*12000)).astype(np.float32))
+                rows.append(dict(source=name,file=name,frames=13*12000,offset_samples=0))
+            a=SimpleNamespace(cache=d,seed=42,audio_seconds=None,audio_clips=None,rotating_clips=None)
+            asmr.geometry(12000,512,32)
+            x=asmr.panel_selection(a,rows,1,15360)
+            y=asmr.panel_selection(a,rows,1000,15360)
+            self.assertEqual([v[1] for v in x],[3,6,12])
+            self.assertEqual(len({v[3]["source"] for v in x}),3)
+            self.assertEqual(x[0][3],y[0][3])
+            self.assertNotEqual([v[3] for v in x[1:]],[v[3] for v in y[1:]])
+
+
     def test_acoustic_diagnostics(self):
         from acoustic_diagnostics import diagnose_pair
         rng=np.random.default_rng(13)

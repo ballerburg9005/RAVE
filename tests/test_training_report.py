@@ -39,17 +39,17 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(len(files),6)
             self.assertEqual(len(details),3)
             self.assertTrue(all(d["step"]==2 for d in details))
-            self.assertLess(sum(map(len,files.values())),12*1024*1024)
-            # At native HQ rate, the cap must shorten clips, not omit pairs.
+            self.assertLess(sum(map(len,files.values())),16*1024*1024)
+            # All three durations fit at native 48kHz without downsampling.
             for i in range(3):
                 p=root/"runs"/"demo-samples"/"diverse"/f"clip-{i+1:02d}"
-                x=np.random.default_rng(i).normal(0,.03,(48000*6,2)).astype(np.float32)
+                x=np.random.default_rng(i).normal(0,.03,(48000*12,2)).astype(np.float32)
                 sf.write(p/"reference.wav",x,48000,subtype="FLOAT")
                 sf.write(p/"step-2.wav",x,48000,subtype="FLOAT")
             files,details=audio_snapshot(root)
             self.assertEqual(len(files),6)
-            self.assertLess(sum(map(len,files.values())),12*1024*1024)
-            self.assertTrue(all(d["uploaded_seconds"]<6 for d in details))
+            self.assertLess(sum(map(len,files.values())),16*1024*1024)
+            self.assertEqual([d["uploaded_seconds"] for d in details],[3,6,12])
 
     def test_real_git_push(self):
         script=Path(__file__).resolve().parents[1]/"training_report.py"

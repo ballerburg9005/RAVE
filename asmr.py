@@ -363,33 +363,65 @@ def doctor(a):
     print("Preflight passed. This measures engineering throughput, not ASMR quality.")
 
 
-def preview_panel(a,ae,va,anchors,out,step,monitor,n):
-    length=frames(a.audio_seconds)*HOP
-    rotating=choose_clips(a.cache,va,length,a.rotating_clips,a.seed+1709+step)
-    if not rotating: rotating=choose_clips(a.cache,va,n,a.rotating_clips,a.seed+1709+step)
+def panel_selection(a,va,step,n):
+    # Explicit legacy flags remain usable for small experiments and CI.
+    # Default: a fixed 3s anchor, two fresh excerpts of 6s and 12s.
+    plan=([(3., "anchors"),(6., "rotating"),(12., "rotating")]
+          if a.audio_seconds is None and a.audio_clips is None and a.rotating_clips is None
+          else [(a.audio_seconds or 3., "anchors")]*(a.audio_clips if a.audio_clips is not None else 1)
+             + [(a.audio_seconds or 6., "rotating")]*(a.rotating_clips if a.rotating_clips is not None else 0))
+    result=[];used=set()
+    for i,(seconds,kind) in enumerate(plan):
+        length=frames(seconds)*HOP
+        # Fixed anchor must be selected independently of current step.
+        seed=a.seed+17+i*101 if kind=="anchors" else a.seed+1709+step+i*101
+        choices=[r for r in va if r["source"] not in used and r["frames"]>=length]
+        if not choices: choices=[r for r in va if r["frames"]>=length]
+        if not choices:
+            # Tiny synthetic datasets cannot supply the requested duration.
+            length=min(length,max(r["frames"]//HOP*HOP for r in va))
+            choices=[r for r in va if r["frames"]>=length and r["source"] not in used] or va
+        picks=choose_clips(a.cache,choices,length,1,seed)
+        if not picks: continue
+        audio,meta=picks[0];used.add(meta["source"])
+        result.append((kind,seconds,audio,meta))
+    return result
+
+
+def preview_panel(a,ae,va,out,step,monitor,n):
     panel=[]
-    for kind,clips in (("anchors",anchors),("rotating",rotating)):
-        group=[]
-        for k,(audio,meta) in enumerate(clips):
-            label=f"clip-{k+1:02d}"
-            folder=out/(f"anchors-{audio.shape[-1]}-{a.seed}" if kind=="anchors" else f"rotating/step-{step}")/label
-            ref=folder/"reference.wav";rec=folder/f"step-{step}.wav"
-            y=decode_blocks(ae,encode_blocks(ae,audio))
-            if not ref.exists(): write_audio(ref,audio.T)
-            write_audio(rec,y)
-            tag=f"{kind}/{label}"
-            monitor.audio(tag+"/reference",audio.T,SR,step)
-            monitor.audio(tag+"/reconstruction",y,SR,step)
-            q=audio_metrics(audio.T,y,SR)
-            detail=diagnose_pair(audio.T,y,SR,HOP)
-            item=dict(meta,kind=kind,clip=label,reference=str(ref.relative_to(out)),reconstruction=str(rec.relative_to(out)),diagnostics=detail,**q)
-            group.append(item);panel.append(item)
-        if group:
-            prefix="diverse_validation" if kind=="anchors" else "rotating_validation"
-            for key in ("snr_db","ild_error_db","spectral_log_error_db","stereo_correlation_error","local_ild_error_db","local_rms_error_db","local_correlation_error"):
-                monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q[key] for q in group]))})
-            for key in ("envelope_correlation","coherence_error","fine_structure_correlation","excess_grid_modulation_db"):
-                monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q["diagnostics"]["summary"][key] for q in group]))})
+    for i,(kind,seconds,audio,meta) in enumerate(panel_selection(a,va,step,n)):
+        label=f"clip-{i+1:02d}"
+        folder=out/(f"anchors-{audio.shape[-1]}-{a.seed}" if kind=="anchors" else f"rotating/step-{step}")/label
+        ref=folder/"reference.wav";rec=folder/f"step-{step}.wav"
+        y=decode_blocks(ae,encode_blocks(ae,audio))
+        # Decode whole latent frames but present precisely the requested length.
+        length=min(audio.shape[-1],round(seconds*SR))
+        audio=audio[:,:length];y=y[:length]
+        if not ref.exists(): write_audio(ref,audio.T)
+        write_audio(rec,y)
+        if i==0 and kind=="anchors":
+            # Top-level convenience filenames now refer to the short anchor.
+            # Keep the old one-second reference for earlier root-level WAVs.
+            old=out/"reference.wav"
+            if old.exists() and sf.info(old).frames!=length and not (out/"legacy-reference.wav").exists():
+                shutil.copyfile(old,out/"legacy-reference.wav")
+            write_audio(old,audio.T)
+            write_audio(out/f"step-{step}.wav",y)
+        tag=f"{kind}/{label}"
+        monitor.audio(tag+"/reference",audio.T,SR,step)
+        monitor.audio(tag+"/reconstruction",y,SR,step)
+        q=audio_metrics(audio.T,y,SR)
+        detail=diagnose_pair(audio.T,y,SR,HOP)
+        item=dict(meta,kind=kind,clip=label,requested_seconds=seconds,seconds=length/SR,reference=str(ref.relative_to(out)),reconstruction=str(rec.relative_to(out)),diagnostics=detail,**q)
+        panel.append(item)
+    for kind,prefix in (("anchors","diverse_validation"),("rotating","rotating_validation")):
+        group=[q for q in panel if q["kind"]==kind]
+        if not group: continue
+        for key in ("snr_db","ild_error_db","spectral_log_error_db","stereo_correlation_error","local_ild_error_db","local_rms_error_db","local_correlation_error"):
+            monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q[key] for q in group]))})
+        for key in ("envelope_correlation","coherence_error","fine_structure_correlation","excess_grid_modulation_db"):
+            monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q["diagnostics"]["summary"][key] for q in group]))})
     if panel:
         payload=dict(step=step,sample_rate=SR,hop=HOP,clips=panel)
         atomic_json(out/"panels"/f"step-{step}.json",payload)
@@ -417,9 +449,6 @@ def train_codec(a):
     # Preserve the original validation curve for resumed runs; add a separate
     # diverse, long-clip monitor instead of silently changing its definition.
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
-    preview_n=frames(a.audio_seconds)*HOP
-    preview_rows=choose_clips(a.cache,va,preview_n,a.audio_clips,a.seed+17)
-    if not preview_rows: preview_rows=choose_clips(a.cache,va,n,a.audio_clips,a.seed+17)
     lossfn=AudioLoss(SR).to(a.device)
     spatialfn=SpatialLoss(SR).to(a.device)
     opt=torch.optim.AdamW(ae.parameters(),lr=a.lr)
@@ -499,12 +528,8 @@ def train_codec(a):
             checkpoint()
             append_log(a.checkpoint,dict(step=step,spatial_val=vsp.item(),recon=recon.item(),kl=kl.item(),val=val,elapsed_seconds=elapsed,steps_per_second=(step-initial_step)/max(elapsed,.001),peak_vram_gib=mem))
             ref=fixed[0].T.cpu().numpy(); rec=y[0].T.cpu().numpy()
-            write_audio(out/"reference.wav",ref)
-            write_audio(out/f"step-{step}.wav",rec)
             monitor.scalars(step,**{"validation/loss":val,"performance/peak_vram_gib":mem,"validation/reconstruction_peak":float(np.abs(rec).max())})
-            if step==initial_step+1: monitor.audio("audio/reference",ref,SR,step)
-            monitor.audio("audio/reconstruction",rec,SR,step)
-            preview_panel(a,ae,va,preview_rows,out,step,monitor,n)
+            preview_panel(a,ae,va,out,step,monitor,n)
             last_save=time.monotonic()
     checkpoint()
     monitor.close()
@@ -529,8 +554,6 @@ def refine_codec(a):
     train_set=Windows(a.cache,tr,n,a.seed+1)
     val_set=Windows(a.cache,va,n,a.seed+2)
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
-    preview_rows=choose_clips(a.cache,va,frames(a.audio_seconds)*HOP,a.audio_clips,a.seed+17)
-    if not preview_rows: preview_rows=choose_clips(a.cache,va,n,a.audio_clips,a.seed+17)
     ae.requires_grad_(False)
     ae.decoder.requires_grad_(True)
     critic=MultiScaleCritic(a.critic_width).to(a.device)
@@ -583,7 +606,7 @@ def refine_codec(a):
                 append_log(a.checkpoint,dict(step=step,val=val,**stats))
                 monitor.scalars(step,**{"validation/loss":val})
                 print(f"refinement step={step} val={val:.4f}",flush=True)
-                preview_panel(a,ae,va,preview_rows,out,step,monitor,n)
+                preview_panel(a,ae,va,out,step,monitor,n)
                 last_save=time.monotonic()
         checkpoint()
     finally:
@@ -1122,9 +1145,9 @@ def main():
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--spatial-weight",type=float,default=0.,help="Optional extra local binaural loss; use --init-from for an A/B fork")
     q.add_argument("--init-from",help="Start new codec run from matching existing weights with fresh optimizer")
-    q.add_argument("--audio-clips",type=integer,default=3,help="Fixed held-out anchor previews")
-    q.add_argument("--rotating-clips",type=integer,default=3,help="Fresh held-out previews per checkpoint")
-    q.add_argument("--audio-seconds",type=positive,default=20,help="Duration of each validation preview")
+    q.add_argument("--audio-clips",type=integer,help="Override fixed preview count")
+    q.add_argument("--rotating-clips",type=integer,help="Override rotating preview count")
+    q.add_argument("--audio-seconds",type=positive,help="Override preview duration; default panel is 3, 6, 12 seconds")
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
     q.add_argument("--log-every",type=integer,default=20,help="TensorBoard training scalar interval in optimizer updates")
@@ -1138,7 +1161,7 @@ def main():
     q.add_argument("--lr",type=positive,default=1e-4); q.add_argument("--adv-weight",type=positive,default=.1); q.add_argument("--fm-weight",type=positive,default=1.)
     q.add_argument("--minutes",type=positive,default=30); q.add_argument("--steps",type=integer,default=100000)
     q.add_argument("--every",type=integer,default=500); q.add_argument("--seed",type=int,default=42)
-    q.add_argument("--audio-clips",type=integer,default=3); q.add_argument("--rotating-clips",type=integer,default=3); q.add_argument("--audio-seconds",type=positive,default=20)
+    q.add_argument("--audio-clips",type=integer); q.add_argument("--rotating-clips",type=integer); q.add_argument("--audio-seconds",type=positive)
     q.add_argument("--progress-every",type=positive,default=10); q.add_argument("--log-every",type=integer,default=20)
     q.add_argument("--logdir"); q.add_argument("--no-tensorboard",action="store_true"); q.add_argument("--resume",action="store_true")
     q = command("evaluate",evaluate)
