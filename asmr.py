@@ -521,6 +521,36 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         atomic_json(out/"preview-latest.json",payload)
 
 
+def scheduled_lr(schedule,step):
+    """Step is the number of completed updates, not elapsed wall time."""
+    k=max(0,step-schedule["start"])
+    base=schedule["base"]
+    warm=schedule["warmup"]
+    decay=schedule["decay"]
+    floor=schedule["floor"]
+    if k<warm:return base*(.1+.9*(k+1)/warm)
+    if decay==0:return base
+    t=min(1.,max(0.,(k-warm)/decay))
+    return base*(floor+(1-floor)*.5*(1+math.cos(math.pi*t)))
+
+
+def codec_schedule(a,ae,step,restored,old=None):
+    hq=isinstance(ae,HQCodec)
+    if old is not None:
+        base=old["base"] if a.lr is None else a.lr
+        warm=old["warmup"] if a.lr_warmup_steps is None else a.lr_warmup_steps
+        decay=old["decay"] if a.lr_decay_steps is None else a.lr_decay_steps
+        floor=old["floor"] if a.lr_floor_ratio is None else a.lr_floor_ratio
+        if (base,warm,decay,floor)==(old["base"],old["warmup"],old["decay"],old["floor"]):return old
+        return dict(base=base,warmup=warm,decay=decay,floor=floor,start=step)
+    base=restored if a.lr is None else a.lr
+    # Legacy checkpoints with no schedule resume at their saved fixed rate.
+    warm=a.lr_warmup_steps if a.lr_warmup_steps is not None else (500 if hq and step==0 else 0)
+    decay=a.lr_decay_steps if a.lr_decay_steps is not None else (30000 if hq and step==0 else 0)
+    floor=a.lr_floor_ratio if a.lr_floor_ratio is not None else .1
+    return dict(base=base,warmup=warm,decay=decay,floor=floor,start=step)
+
+
 def train_codec(a):
     check_checkpoint(a)
     start=time.monotonic()
@@ -550,6 +580,7 @@ def train_codec(a):
     warmup=10000 if isinstance(ae,HQCodec) else 1000
     opt=torch.optim.AdamW(ae.parameters(),lr=a.lr if a.lr is not None else (1e-4 if isinstance(ae,HQCodec) else 3e-4))
     step=0
+    old_schedule=None
     parent_hash=None
     init_step=0
     if a.init_from:
@@ -571,17 +602,19 @@ def train_codec(a):
         if ck.get("spatial_weight",0.)!=a.spatial_weight: raise ValueError("Use same --spatial-weight to resume; fork with --init-from to change objective")
         parent_hash=ck.get("parent_hash");init_step=ck.get("init_step",0)
         ae.load_state_dict(ck["model"]);opt.load_state_dict(ck["optimizer"]);step=ck["step"]
-        if a.lr is not None:
-            for group in opt.param_groups: group["lr"]=a.lr
+        old_schedule=ck.get("lr_schedule")
         train_set.rng.setstate(ck["rng"])
         torch.set_rng_state(ck["torch_rng"].cpu())
         if a.device.startswith("cuda") and ck["cuda_rng"] is not None:
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
+    schedule=codec_schedule(a,ae,step,opt.param_groups[0]["lr"],old_schedule)
+    for group in opt.param_groups:group["lr"]=scheduled_lr(schedule,step)
+    print(f"LR schedule: {schedule}",flush=True)
     if isinstance(ae,HQCodec): print(f"HQ valid center: {(n-2*ae.valid_margin)/SR:.3f}s; context per side: {ae.valid_margin/SR:.3f}s; beta={a.beta:g}",flush=True)
     print(f"Effective learning rate: {opt.param_groups[0]['lr']:.6g}",flush=True)
     def checkpoint():
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",config=config,cache=fingerprint,seed=a.seed,
-            crop=n,batch=a.batch,beta=a.beta,spatial_weight=a.spatial_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
+            crop=n,batch=a.batch,beta=a.beta,lr_schedule=schedule,spatial_weight=a.spatial_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     print(f"Codec: {config}; hop={HOP}; crop={n/SR:.3f}s; parameters={sum(p.numel() for p in ae.parameters()):,}; files={len({r['source'] for r in tr})}/{len({r['source'] for r in va})}",flush=True)
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
@@ -599,6 +632,7 @@ def train_codec(a):
         x=x.transpose(1,2).contiguous().to(a.device)
         inp=inp.transpose(1,2).contiguous().to(a.device)
         if isinstance(ae,HQCodec): x,inp=augment_stereo(x,inp)
+        for group in opt.param_groups:group["lr"]=scheduled_lr(schedule,step)
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
             y,kl=ae(inp)
@@ -622,14 +656,18 @@ def train_codec(a):
         if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=300:
             ae.eval()
             with torch.no_grad():
-                y,_=ae(fixed)
+                mu,logvar=ae.distribution(fixed)
+                y=ae.decode(mu)
                 val=lossfn(fixed,y).item()
+                posterior_std=float(torch.exp(.5*logvar).mean())
+                latent_std=float(mu.std(dim=-1,unbiased=False).mean())
                 vsp,vterms=spatialfn(lossfn.crop(fixed),lossfn.crop(y)) if isinstance(ae,HQCodec) else spatialfn(fixed,y)
             elapsed=time.monotonic()-start
             mem=torch.cuda.max_memory_allocated(a.device)/2**30 if a.device.startswith("cuda") else 0
             print(f"step={step} recon={recon.item():.4f} kl={kl.item():.4f} val={val:.4f} steps/s={(step-initial_step)/max(elapsed,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
             print(f"spatial validation: envelope={vterms['envelope'].item():.4f} ILD={vterms['ild'].item():.4f} relative phase/coherence={vterms['complex_spatial'].item():.4f}",flush=True)
             monitor.scalars(step,**{"spatial/validation_"+k:v.item() for k,v in vterms.items()})
+            monitor.scalars(step,**{"validation/posterior_std":posterior_std,"validation/latent_temporal_std":latent_std})
             checkpoint()
             append_log(a.checkpoint,dict(step=step,lr=opt.param_groups[0]["lr"],spatial_val=vsp.item(),recon=recon.item(),kl=kl.item(),val=val,elapsed_seconds=elapsed,steps_per_second=(step-initial_step)/max(elapsed,.001),peak_vram_gib=mem))
             ref=fixed[0].T.cpu().numpy(); rec=y[0].T.cpu().numpy()
@@ -1382,7 +1420,10 @@ def main():
     q.add_argument("--steps",type=integer,default=100000)
     q.add_argument("--minutes",type=positive,default=180)
     q.add_argument("--every",type=integer,default=500)
-    q.add_argument("--lr",type=positive,help="Default 3e-4 for new runs; preserve saved LR on resume unless explicitly specified")
+    q.add_argument("--lr",type=positive,help="Base rate: HQ 1e-4, legacy 3e-4; preserve schedule on resume unless changed")
+    q.add_argument("--lr-warmup-steps",type=int,help="HQ default 500, legacy 0")
+    q.add_argument("--lr-decay-steps",type=int,help="HQ default 30000, legacy 0; 0 disables decay")
+    q.add_argument("--lr-floor-ratio",type=positive,help="Cosine minimum as fraction of base LR; default .1")
     q.add_argument("--beta",type=positive)
     q.add_argument("--degraded",help="Optional paired lossy-codec degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)
@@ -1477,6 +1518,7 @@ def main():
     if a.command=="audit-codec" and a.oracle_steps<0: p.error("--oracle-steps must be nonnegative")
     if a.command=="refine-codec" and a.warmup<0: p.error("--warmup must be nonnegative")
     if a.command=="degrade" and "mp3" in a.codecs and any(b<32 or b>320 for b in a.bitrates): p.error("MP3 test bitrates must be 32–320 kbps")
+    if a.command=="train-codec" and (any(v is not None and v<0 for v in (a.lr_warmup_steps,a.lr_decay_steps)) or (a.lr_floor_ratio is not None and a.lr_floor_ratio>1)): p.error("Invalid learning-rate schedule")
     if a.command=="train-codec" and (not math.isfinite(a.spatial_weight) or a.spatial_weight<0): p.error("--spatial-weight must be finite and nonnegative")
     if a.command=="train-codec" and a.resume and a.init_from: p.error("Choose --resume or --init-from, not both")
     if a.command=="train-codec" and not 0<=a.degrade_prob<=1: p.error("--degrade-prob must be 0..1")

@@ -17,6 +17,55 @@ from refinement import MultiScaleCritic, refine_update
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_schedule(self):
+        from asmr import scheduled_lr
+        q=dict(start=100,base=.0001,warmup=10,decay=100,floor=.1)
+        self.assertLess(scheduled_lr(q,100),q["base"])
+        self.assertAlmostEqual(scheduled_lr(q,110),q["base"])
+        self.assertAlmostEqual(scheduled_lr(q,210),.00001)
+        self.assertEqual(scheduled_lr(q,210),scheduled_lr(q,1000))
+    def test_hq_full_width(self):
+        from hq_codec import HQCodec,HQAudioLoss
+        m=HQCodec()
+        n=((2*m.valid_margin+12000+511)//512)*512
+        x=torch.randn(1,2,n)*.02
+        opt=torch.optim.AdamW(m.parameters(),lr=.0001)
+        y,kl=m(x);loss=HQAudioLoss(m)(x,y)+.005*kl
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(m.parameters(),5,error_if_nonfinite=True)
+        opt.step()
+        count=sum(p.numel() for p in m.parameters())
+        print(f"Full HQ model: {count:,} parameters; crop {n/m.sr:.3f}s; valid margin {m.valid_margin/m.sr:.3f}s; loss {loss.item():.5f}",flush=True)
+        self.assertGreater(count,5000000)
+        self.assertEqual(x.shape,y.shape)
+
+    def test_hq_cli(self):
+        def run(*args):
+            with patch("sys.argv",["asmr.py",*map(str,args)]): main()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);source=root/"source";source.mkdir()
+            for i in range(3):
+                sf.write(source/f"{i}.wav",np.random.default_rng(i).normal(0,.03,(60000,2)),12000,subtype="FLOAT")
+            pcm=root/"pcm";lat=root/"lat";c=root/"hq.pt";p=root/"prior.pt";ref=root/"refined.pt"
+            run("ingest",source,pcm)
+            args=["--architecture","hq","--width",4,"--dim",8,"--depth",1,"--seconds",4,"--batch",1,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu"]
+            run("train-codec",pcm,c,*args,"--steps",1)
+            first=torch.load(c,map_location="cpu",weights_only=True)
+            run("train-codec",pcm,c,*args,"--steps",2,"--resume")
+            final=torch.load(c,map_location="cpu",weights_only=True)
+            self.assertEqual(first["lr_schedule"],final["lr_schedule"])
+            self.assertEqual(final["step"],2)
+            run("refine-codec",pcm,ref,"--batch",1,"--critic-width",4,"--warmup",0,"--steps",1,"--codec",c,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu")
+            refined=torch.load(ref,map_location="cpu",weights_only=True)
+            self.assertTrue(all(torch.equal(v,refined["model"][k]) for k,v in final["model"].items() if k.startswith("encoder.")))
+            run("prepare",pcm,lat,"--codec",ref,"--min-seconds",1,"--device","cpu")
+            run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",1,"--steps",1,"--codec",ref,"--preview-steps",2,"--device","cpu")
+            run("generate",p,root/"generated.wav","--codec",ref,"--steps",2,"--seconds",2,"--device","cpu")
+            x,sr=sf.read(root/"generated.wav",always_2d=True)
+            self.assertEqual(x.shape,(24000,2))
+            self.assertEqual(sr,12000)
+            self.assertTrue(np.isfinite(x).all())
+
     def test_hq_codec(self):
         from hq_codec import HQCodec,HQAudioLoss,augment_stereo
         for sr in (12000,24000,48000):
