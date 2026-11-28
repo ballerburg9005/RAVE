@@ -492,6 +492,30 @@ def pinned_panel(a,va,out):
     return result
 
 
+def contextual_preview(ae,cache,rows,audio,meta):
+    """Reconstruct the excerpt with its actual neighboring PCM context.
+    Avoid manufacturing zero-padding boundaries at the edges of every
+    reference; use identical offsets and lengths for comparison.
+    """
+    if not isinstance(ae,HQCodec) or "file" not in meta:
+        return decode_blocks(ae,encode_blocks(ae,audio))
+    row=next((r for r in rows if r["file"]==meta["file"] and r["source"]==meta["source"]),None)
+    if row is None:raise ValueError("Preview source is not in held-out cache")
+    pcm=np.load(Path(cache)/row["file"],mmap_mode="r")
+    offset=meta["offset_samples"]-row["offset_samples"]
+    length=audio.shape[-1]
+    if offset<0 or offset+length>pcm.shape[-1]:raise ValueError("Preview interval exceeds PCM")
+    # Preserve the original excerpt's latent-grid phase; use whole-hop
+    # context on either side and never cross source/chunk boundaries.
+    margin=ae.valid_margin
+    left=min(margin,offset//HOP*HOP)
+    right=min(margin,(pcm.shape[-1]-offset-length)//HOP*HOP)
+    x=np.array(pcm[:,offset-left:offset+length+right],dtype=np.float32)
+    if not np.array_equal(x[:,left:left+length],audio):raise ValueError("Preview source changed")
+    y=decode_blocks(ae,encode_blocks(ae,x))
+    return y[left:left+length]
+
+
 def preview_panel(a,ae,va,out,step,monitor,n):
     panel=[]
     refs=[];recs=[]
@@ -507,7 +531,7 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         else:
             folder=out/(f"anchors-{audio.shape[-1]}-{a.seed}" if kind=="anchors" else f"rotating/step-{step}")/label
         ref=folder/"reference.wav";rec=folder/f"step-{step}.wav"
-        y=decode_blocks(ae,encode_blocks(ae,audio))
+        y=contextual_preview(ae,getattr(a,"cache",None),va,audio,meta)
         # Decode whole latent frames but present precisely the requested length.
         length=min(audio.shape[-1],round(seconds*SR))
         audio=audio[:,:length];y=y[:length]
@@ -529,12 +553,13 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         for key in ("envelope_correlation","coherence_error","fine_structure_correlation","excess_grid_modulation_db"):
             monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q["diagnostics"]["summary"][key] for q in group]))})
     if panel:
-        # Probe one real anchor at full codec geometry, not padded playback.
-        # Use a short crop to keep checkpoint overhead bounded.
+        # HQ probes need enough actual signal to exclude receptive-field
+        # boundaries. Use one longer excerpt rather than the shortest anchor.
         if getattr(a,"audit_previews",True):
-            clip=refs[0].T
-            count=min(clip.shape[-1]//HOP,max(1,frames(1.3))) * HOP
-            if count>=HOP*4:
+            hq=isinstance(ae,HQCodec)
+            clip=(max((v for v in refs if len(v)>round(SR*.25)),key=len) if hq else refs[0]).T
+            count=min(clip.shape[-1]//HOP,frames(6. if hq else 1.3)) * HOP
+            if count>=HOP*4 and (not hq or count>=2*ae.valid_margin+SR//4):
                 probe=torch.as_tensor(np.array(clip[:,:count],copy=True),device=next(ae.parameters()).device)[None]
                 evidence=quick_probe(ae,probe)
                 atomic_json(out/"audit-latest.json",dict(step=step,sample_rate=SR,hop=HOP,probe=evidence))
@@ -1333,8 +1358,7 @@ def evaluate(a):
         pcm=np.load(Path(a.cache)/row["file"],mmap_mode="r")
         offset=rng.randrange(pcm.shape[-1]-n+1)
         ref=np.array(pcm[:,offset:offset+n]).T
-        z=encode_blocks(ae,ref.T)
-        rec=decode_blocks(ae,z)
+        rec=contextual_preview(ae,a.cache,eligible,ref.T,dict(source=source,file=row["file"],offset_samples=row["offset_samples"]+offset))
         tag=f"clip-{i+1:02d}"
         write_audio(out/(tag+".reference.wav"),ref)
         write_audio(out/(tag+".reconstruction.wav"),rec)

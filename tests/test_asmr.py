@@ -80,16 +80,20 @@ class Tests(unittest.TestCase):
             self.assertEqual(x.shape,y.shape)
             del m,opt,loss,y,x
 
-    def test_hq_cli(self):
+    def test_hq_cli_12k(self):self.hq_cli(12000)
+    def test_hq_cli_24k(self):self.hq_cli(24000)
+    def test_hq_cli_48k(self):self.hq_cli(48000)
+
+    def hq_cli(self,sr):
         def run(*args):
             with patch("sys.argv",["asmr.py",*map(str,args)]): main()
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);source=root/"source";source.mkdir()
             for i in range(3):
-                sf.write(source/f"{i}.wav",np.random.default_rng(i).normal(0,.03,(60000,2)),12000,subtype="FLOAT")
+                sf.write(source/f"{i}.wav",np.random.default_rng(i).normal(0,.03,(48000*5,2)),48000,subtype="FLOAT")
             pcm=root/"pcm";lat=root/"lat";c=root/"hq.pt";p=root/"prior.pt";ref=root/"refined.pt"
-            run("ingest",source,pcm)
-            run("doctor","--architecture","hq","--width",4,"--dim",8,"--depth",1,"--batch",1,"--steps",1,"--crop",4,"--cache",pcm,"--context",1,"--prior-width",32,"--prior-layers",1,"--prior-batch",1,"--phase2","--device","cpu")
+            run("ingest",source,pcm,"--rate",sr)
+            if sr==12000:run("doctor","--architecture","hq","--width",4,"--dim",8,"--depth",1,"--batch",1,"--steps",1,"--crop",4,"--cache",pcm,"--context",1,"--prior-width",32,"--prior-layers",1,"--prior-batch",1,"--phase2","--device","cpu")
             args=["--architecture","hq","--width",4,"--dim",8,"--depth",1,"--seconds",4,"--batch",1,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu"]
             run("train-codec",pcm,c,*args,"--steps",1)
             first=torch.load(c,map_location="cpu",weights_only=True)
@@ -103,10 +107,12 @@ class Tests(unittest.TestCase):
             run("prepare",pcm,lat,"--codec",ref,"--min-seconds",1,"--device","cpu")
             run("train",lat,p,"--prior-arch","dit","--width",32,"--layers",1,"--seconds",1,"--batch",1,"--steps",1,"--codec",ref,"--preview-steps",2,"--device","cpu")
             run("generate",p,root/"generated.wav","--codec",ref,"--steps",2,"--seconds",2,"--device","cpu")
-            x,sr=sf.read(root/"generated.wav",always_2d=True)
-            self.assertEqual(x.shape,(24000,2))
-            self.assertEqual(sr,12000)
+            x,rate=sf.read(root/"generated.wav",always_2d=True)
+            self.assertEqual(x.shape,(2*sr,2))
+            self.assertEqual(rate,sr)
             self.assertTrue(np.isfinite(x).all())
+            run("evaluate",pcm,root/"eval","--codec",ref,"--seconds",1,"--clips",1,"--device","cpu")
+            self.assertEqual(json.loads((root/"eval"/"report.json").read_text())["sample_rate"],sr)
 
     def test_hq_codec(self):
         from hq_codec import HQCodec,HQAudioLoss,augment_stereo
@@ -145,6 +151,33 @@ class Tests(unittest.TestCase):
         q=refine_update(m,d,x,g,o,loss,.1,1.,True,False)
         self.assertNotIn("discriminator",q)
         self.assertTrue(all(torch.equal(v,m.encoder.state_dict()[k]) for k,v in old.items()))
+
+    def test_hq_block_equivalence(self):
+        import asmr
+        from hq_codec import HQCodec
+        for sr in (12000,24000,48000):
+            m=HQCodec(sr=sr,width=4,dim=8,depth=3,noise_coherence="complex",loss_profile="physical").eval()
+            asmr.geometry(sr,m.hop,m.dim)
+            rng=np.random.default_rng(71)
+            x=rng.normal(0,.02,(2,m.hop*180)).astype(np.float32)
+            with torch.no_grad():
+                z=m.encode(torch.from_numpy(x[None]))[0].numpy()
+                y=m.decode(torch.from_numpy(z[None]))[0].T.numpy()
+            zb=asmr.encode_blocks(m,x,block_seconds=1)
+            yb=asmr.decode_blocks(m,z,block_seconds=1)
+            self.assertTrue(np.allclose(z,zb,rtol=2e-4,atol=2e-6),f"encode seam {sr}")
+            self.assertTrue(np.allclose(y,yb,rtol=2e-4,atol=2e-6),f"decode seam {sr}")
+            with tempfile.TemporaryDirectory() as d:
+                np.save(Path(d)/"x.npy",x)
+                offset=m.hop*70;length=m.hop*30
+                row=dict(source="s",file="x.npy",offset_samples=0,frames=x.shape[-1])
+                meta=dict(source="s",file="x.npy",offset_samples=offset)
+                clip=x[:,offset:offset+length]
+                v=asmr.contextual_preview(m,d,[row],clip,meta)
+                # Stochastic excitation uses the local decode time origin;
+                # compare deterministic waveform branch separately above.
+                self.assertEqual(v.shape,(length,2))
+                self.assertTrue(np.isfinite(v).all())
 
     def test_hq_noise_overlap(self):
         from hq_codec import StereoFilteredNoise
