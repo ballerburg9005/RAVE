@@ -121,3 +121,14 @@ python asmr.py evaluate pcm12 runs/eval-refined --codec runs/codec12-refined.pt 
 ``
 
 This follows RAVE's two-phase training principle: freeze the encoder, train multi-scale joint-stereo waveform critics with hinge loss and update the decoder using the original reconstruction loss plus adversarial and feature matching objectives. Default 500 discriminator-only warmup steps; FP32 for the experimental phase. The source checkpoint is read-only and the new checkpoint can be resumed using the identical command plus --resume. Encoder equality and actual decoder parameter changes are tested. This is an experimental implementation, not a proven HQ codec; it may worsen fidelity or generate artificial texture. Compare equal-rate original and refined models on held-out clips. For 48 kHz, first ingest at 48000 and train a matching base codec; do not upsample a 12 kHz checkpoint. Latent caches remain bound to exact codec hashes; select a final checkpoint before preparing them. No claim of restoration of pre-existing lossy artifacts.
+
+## Share training metrics with Git
+
+The repository is public; the reporting hook is opt-in. It sends numeric training loss, validation, ETA, spatial/latent diagnostics and TensorBoard scalar samples (plus checkpoint run names) to the separate `training-report` branch. No source audio, generated audio, source filenames, model weights, latent caches, TensorBoard text or raw event files are uploaded. Run names and numeric metrics are public if origin is public. The hook does not stage, commit or alter your working tree and works even when master has no new code commits.
+
+```sh
+git pull && python training_report.py --install
+git push
+```
+
+Read the latest snapshot at `training-report:report.json`. To publish without a hook, use `python training_report.py --publish`; to inspect locally first, use `python training_report.py --export report.json`. The hook refuses to overwrite an existing pre-push hook or custom hooksPath. Disable it by removing the installed pre-push hook. If TensorBoard is unavailable to python3, sparse checkpoint metrics still work. Reports retain up to 24 recent runs and 300 samples per scalar. No automatic audio upload; use a private transfer for audio comparisons.

@@ -7,3 +7,14 @@ runs/
 *.npy
 *.pt
 *.jsonl
+
+/pcm*/
+/lat*/
+/degraded*/
+*.webm
+*.mp3
+*.flac
+*.m4a
+*.ogg
+*.safetensors
+/report.json
