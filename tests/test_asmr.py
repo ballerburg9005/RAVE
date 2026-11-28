@@ -9,8 +9,20 @@ from asmr import main, Prior, flow_loss, sample
 from codec import Codec, AudioLoss
 from artifacts import profile, opus_roundtrip
 from unittest.mock import patch
+from progress import Progress, duration
 
 class Tests(unittest.TestCase):
+    def test_eta(self):
+        with patch("progress.time.monotonic",return_value=100):
+            p=Progress(200,10000,100,minutes=1,interval=10)
+        self.assertIsNone(p.report(210,now=101))
+        d=p.report(400,every=1000,last_save=100,now=110)
+        self.assertEqual(d["steps_per_second"],20)
+        self.assertEqual(d["finish_eta_seconds"],50)
+        self.assertEqual(d["projected_final_step"],1400)
+        self.assertEqual(d["next_preview_eta_seconds"],30)
+        self.assertEqual(duration(3661),"01:01:01")
+
     def test_codec(self):
         m=Codec(width=4,dim=8,depth=1)
         x=torch.randn(2,2,4096)*.1

@@ -18,6 +18,7 @@ import torch
 from torch import nn
 from codec import Codec, AudioLoss
 from artifacts import profile, opus_roundtrip
+from progress import Progress
 import torch.nn.functional as F
 
 SR, HOP, DIM = 12000, 512, 32  # preview defaults; manifests/checkpoints set runtime geometry
@@ -364,6 +365,7 @@ def train_codec(a):
     out=Path(a.checkpoint).parent/(Path(a.checkpoint).stem+"-samples")
     last_save=time.monotonic()
     initial_step=step
+    progress=Progress(step,a.steps,start,a.minutes,a.progress_every)
     stop,previous=stop_handler()
     while not stop[0] and step<a.steps and time.monotonic()-start<a.minutes*60:
         ae.train()
@@ -379,6 +381,7 @@ def train_codec(a):
         loss.backward()
         nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
         opt.step();step+=1
+        progress.report(step,a.every,last_save)
         if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=300:
             ae.eval()
             with torch.no_grad():
@@ -410,7 +413,10 @@ def prepare(a):
     # Blockwise encoding with context; no resets in the saved chronological sequence.
     block=frames(10)
     context=32
-    for row in m["entries"]:
+    eligible=[row for row in m["entries"] if row["frames"]//HOP>=frames(a.min_seconds)]
+    started=time.monotonic()
+    progress=Progress(0,len(eligible),started,interval=10)
+    for row in eligible:
         pcm=np.load(Path(a.input)/row["file"],mmap_mode="r")
         n=pcm.shape[-1]//HOP
         if n<frames(a.min_seconds): continue
@@ -423,6 +429,7 @@ def prepare(a):
         z=np.concatenate(parts,axis=1)
         np.save(out/row["file"],z.astype(np.float16))
         rows.append(dict(row,frames=n))
+        progress.report(len(rows),force=len(rows)==len(eligible))
     if not rows: raise ValueError("No eligible latents")
     atomic_json(out/"manifest.json",dict(kind="latent-v1",sample_rate=SR,hop=HOP,dim=DIM,
         codec_hash=file_hash(a.codec),holdout=ck["holdout"],entries=rows))
@@ -573,6 +580,7 @@ def train(a):
     bf16 = a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
     initial_step=step
     last_save=time.monotonic()
+    progress=Progress(step,a.steps,start,a.minutes,a.progress_every)
     stop,previous=stop_handler()
     while not stop[0] and step < a.steps and (time.monotonic()-start) < a.minutes*60:
         model.train()
@@ -587,6 +595,7 @@ def train(a):
         nn.utils.clip_grad_norm_(model.parameters(),1.0,error_if_nonfinite=True)
         opt.step()
         step += 1
+        progress.report(step,a.every,last_save)
         if step == initial_step+1 or step % a.every == 0 or time.monotonic()-last_save>=300:
             model.eval()
             with torch.no_grad():
@@ -724,6 +733,7 @@ def main():
     q.add_argument("--degraded",help="Optional paired Opus degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--seed",type=int,default=42)
+    q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
     q.add_argument("--resume",action="store_true")
     q = command("prepare",prepare)
     q.add_argument("input"); q.add_argument("cache")
@@ -743,6 +753,7 @@ def main():
     q.add_argument("--lr",type=positive,default=3e-4)
     q.add_argument("--every",type=integer,default=100)
     q.add_argument("--seed",type=int,default=42)
+    q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
     q.add_argument("--resume",action="store_true")
     q = command("generate",generate)
     q.add_argument("checkpoint"); q.add_argument("output"); q.add_argument("--codec",required=True)
