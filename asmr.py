@@ -66,6 +66,8 @@ def codec_config(a,sr):
     if a.architecture=="hq":
         config=dict(sr=sr,width=a.width or 48,dim=a.dim or 64,depth=a.depth or 3,architecture="hq",upsample=a.upsample)
         if a.noise_coherence!="real":config["noise_coherence"]=a.noise_coherence
+        profile=getattr(a,"loss_profile",None) or "physical"
+        if profile!="legacy":config["loss_profile"]=profile
         return config
     return dict(sr=sr,width=a.width or 16,dim=a.dim or 32,depth=a.depth or 2)
 
@@ -576,19 +578,23 @@ def scheduled_lr(schedule,step):
 
 def codec_schedule(a,ae,step,restored,old=None):
     hq=isinstance(ae,HQCodec)
-    if old is not None:
-        base=old["base"] if a.lr is None else a.lr
-        warm=old["warmup"] if a.lr_warmup_steps is None else a.lr_warmup_steps
-        decay=old["decay"] if a.lr_decay_steps is None else a.lr_decay_steps
-        floor=old["floor"] if a.lr_floor_ratio is None else a.lr_floor_ratio
-        if (base,warm,decay,floor)==(old["base"],old["warmup"],old["decay"],old["floor"]):return old
-        return dict(base=base,warmup=warm,decay=decay,floor=floor,start=step)
+    requested=any(v is not None for v in (a.lr,a.lr_warmup_steps,a.lr_decay_steps,a.lr_floor_ratio))
+    if old is not None and not requested:return old
+    if old is not None and a.lr is not None and a.lr==old["base"] and all(v is None for v in (a.lr_warmup_steps,a.lr_decay_steps,a.lr_floor_ratio)):
+        return old
+    # Fresh HQ training warms up then holds a constant rate. Decay is a
+    # deliberate experimental choice, never a function of the time budget.
+    # An explicit rate change on continuation is a new constant-rate segment
+    # unless the user explicitly asks for warmup or cosine decay.
     base=restored if a.lr is None else a.lr
-    # Legacy checkpoints with no schedule resume at their saved fixed rate.
     warm=a.lr_warmup_steps if a.lr_warmup_steps is not None else (500 if hq and step==0 else 0)
-    decay=a.lr_decay_steps if a.lr_decay_steps is not None else (30000 if hq and step==0 else 0)
-    floor=a.lr_floor_ratio if a.lr_floor_ratio is not None else .1
+    decay=a.lr_decay_steps if a.lr_decay_steps is not None else 0
+    floor=a.lr_floor_ratio if a.lr_floor_ratio is not None else (old["floor"] if old else .1)
     return dict(base=base,warmup=warm,decay=decay,floor=floor,start=step)
+
+
+def training_active(a,step,start,stop):
+    return not stop[0] and (a.steps is None or step<a.steps) and (a.minutes is None or time.monotonic()-start<a.minutes*60)
 
 
 def train_codec(a):
@@ -597,6 +603,9 @@ def train_codec(a):
     torch.manual_seed(a.seed)
     torch.set_float32_matmul_precision("high")
     m,fingerprint=manifest(a.cache,"pcm-v1")
+    resume_ck=torch.load(a.checkpoint,map_location="cpu",weights_only=True) if a.resume else None
+    if resume_ck is not None and a.loss_profile is None:
+        a.loss_profile=resume_ck["config"].get("loss_profile","legacy")
     config=codec_config(a,m["sample_rate"])
     ae=build_codec(config).to(a.device)
     geometry(ae.sr,ae.hop,ae.dim)
@@ -635,7 +644,7 @@ def train_codec(a):
         print(f"Forked weights from {a.init_from} at step {init_step}; new optimizer and run",flush=True)
         del ck
     if a.resume:
-        ck=torch.load(a.checkpoint,map_location=a.device,weights_only=True)
+        ck=resume_ck
         if ck.get("stage")=="refinement": raise ValueError("Use refine-codec --resume for a refinement checkpoint")
         if (ck["config"],ck["cache"],ck["seed"],ck["crop"],ck["batch"],ck["beta"],ck.get("degradation_hash"),ck.get("degrade_prob",.35))!=(config,fingerprint,a.seed,n,a.batch,a.beta,degradation_hash,a.degrade_prob):
             raise ValueError("Resume requires identical model/cache/crop/batch/seed/beta")
@@ -647,6 +656,7 @@ def train_codec(a):
         torch.set_rng_state(ck["torch_rng"].cpu())
         if a.device.startswith("cuda") and ck["cuda_rng"] is not None:
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
+        del ck,resume_ck
     schedule=codec_schedule(a,ae,step,opt.param_groups[0]["lr"],old_schedule)
     for group in opt.param_groups:group["lr"]=scheduled_lr(schedule,step)
     print(f"LR schedule: {schedule}",flush=True)
@@ -666,7 +676,7 @@ def train_codec(a):
     monitor=Monitor(a.checkpoint,step,not a.no_tensorboard,a.logdir)
     monitor.text("run/config",json.dumps(vars(a),default=str,indent=2),step)
     stop,previous=stop_handler()
-    while not stop[0] and step<a.steps and time.monotonic()-start<a.minutes*60:
+    while training_active(a,step,start,stop):
         ae.train()
         x,inp=train_set.paired_batch(a.batch,a.degraded,a.degrade_prob)
         x=x.transpose(1,2).contiguous().to(a.device)
@@ -864,7 +874,7 @@ def refine_codec(a):
     stop,previous=stop_handler()
     print(f"{'HQ' if hq else 'Experimental legacy'} refinement: {SR} Hz, frozen encoder, {a.warmup} discriminator-only warmup steps",flush=True)
     try:
-        while not stop[0] and step<a.steps and time.monotonic()-start<a.minutes*60:
+        while training_active(a,step,start,stop):
             x=train_set.batch(a.batch).transpose(1,2).contiguous().to(a.device)
             # FP32 by default for this experimental adversarial phase.
             if hq:x,_=augment_stereo(x,x)
@@ -1144,7 +1154,7 @@ def train(a):
     monitor=Monitor(a.checkpoint,step,not a.no_tensorboard,a.logdir)
     monitor.text("run/config",json.dumps(vars(a),default=str,indent=2),step)
     stop,previous=stop_handler()
-    while not stop[0] and step < a.steps and (time.monotonic()-start) < a.minutes*60:
+    while training_active(a,step,start,stop):
         model.train()
         x = (train_set.batch(a.batch).to(a.device)-mean)/std
         opt.zero_grad(set_to_none=True)
@@ -1431,6 +1441,7 @@ def main():
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
     q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
+    q.add_argument("--loss-profile",choices=["legacy","physical"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
@@ -1470,16 +1481,17 @@ def main():
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
     q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
+    q.add_argument("--loss-profile",choices=["legacy","physical"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
     q.add_argument("--batch",type=integer,default=8)
-    q.add_argument("--steps",type=integer,default=100000)
-    q.add_argument("--minutes",type=positive,default=180)
+    q.add_argument("--steps",type=integer,help="Optional absolute update limit; default: train until stopped")
+    q.add_argument("--minutes",type=positive,help="Optional wall-time limit; default: none")
     q.add_argument("--every",type=integer,default=500)
     q.add_argument("--lr",type=positive,help="Base rate: HQ 1e-4, legacy 3e-4; preserve schedule on resume unless changed")
     q.add_argument("--lr-warmup-steps",type=int,help="HQ default 500, legacy 0")
-    q.add_argument("--lr-decay-steps",type=int,help="HQ default 30000, legacy 0; 0 disables decay")
+    q.add_argument("--lr-decay-steps",type=int,help="Optional cosine-decay length in updates; default 0 (constant after warmup)")
     q.add_argument("--lr-floor-ratio",type=positive,help="Cosine minimum as fraction of base LR; default .1")
     q.add_argument("--beta",type=positive)
     q.add_argument("--degraded",help="Optional paired lossy-codec degradation cache")
@@ -1507,7 +1519,7 @@ def main():
     q.add_argument("--critic-width",type=integer,default=16); q.add_argument("--warmup",type=int,default=500)
     q.add_argument("--lr",type=positive,default=1e-4); q.add_argument("--adv-weight",type=positive,default=.1); q.add_argument("--fm-weight",type=positive)
     q.add_argument("--discriminator-every",type=integer,help="Default HQ 2, legacy 1")
-    q.add_argument("--minutes",type=positive,default=30); q.add_argument("--steps",type=integer,default=100000)
+    q.add_argument("--minutes",type=positive,help="Optional wall-time limit; default: none"); q.add_argument("--steps",type=integer,help="Optional absolute update limit; default: train until stopped")
     q.add_argument("--every",type=integer,default=500); q.add_argument("--seed",type=int,default=42)
     q.add_argument("--audio-clips",type=integer); q.add_argument("--rotating-clips",type=integer); q.add_argument("--audio-seconds",type=positive)
     q.add_argument("--no-audit-previews",dest="audit_previews",action="store_false")
@@ -1534,8 +1546,8 @@ def main():
     q = command("train",train)
     q.add_argument("cache"); q.add_argument("checkpoint")
     q.add_argument("--seconds",type=positive,default=60)
-    q.add_argument("--steps",type=integer,default=100000)
-    q.add_argument("--minutes",type=positive,default=30)
+    q.add_argument("--steps",type=integer,help="Optional absolute update limit; default: train until stopped")
+    q.add_argument("--minutes",type=positive,help="Optional wall-time limit; default: none")
     q.add_argument("--prior-arch",choices=["legacy","dit"])
     q.add_argument("--width",type=integer)
     q.add_argument("--layers",type=integer)

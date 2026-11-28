@@ -32,6 +32,28 @@ class Tests(unittest.TestCase):
         self.assertTrue(torch.equal(z[:8],x[0,:8]))
         self.assertTrue(torch.isfinite(z).all())
 
+    def test_open_ended_training(self):
+        from asmr import training_active,codec_schedule
+        from hq_codec import HQCodec
+        from types import SimpleNamespace
+        import time
+        a=SimpleNamespace(steps=None,minutes=None,lr=None,lr_warmup_steps=None,lr_decay_steps=None,lr_floor_ratio=None)
+        self.assertTrue(training_active(a,10000000,time.monotonic()-10000000,[False]))
+        self.assertFalse(training_active(a,1,time.monotonic(),[True]))
+        p=Progress(0,None,time.monotonic(),interval=1)
+        q=p.report(10,every=5,force=True,now=p.last_time+2)
+        self.assertIsNone(q["finish_eta_seconds"])
+        self.assertEqual(q["next_step_milestone"],15)
+        m=HQCodec(width=4,dim=8,depth=1)
+        schedule=codec_schedule(a,m,0,.0001)
+        self.assertEqual(schedule["decay"],0)
+        self.assertEqual(codec_schedule(a,m,3000,.0001,schedule),schedule)
+        a.lr=.00003
+        new=codec_schedule(a,m,3000,.0001,schedule)
+        self.assertEqual(new["warmup"],0)
+        self.assertEqual(new["decay"],0)
+        self.assertAlmostEqual(new["base"],.00003)
+
     def test_schedule(self):
         from asmr import scheduled_lr
         q=dict(start=100,base=.0001,warmup=10,decay=100,floor=.1)
@@ -42,11 +64,13 @@ class Tests(unittest.TestCase):
     def test_hq_full_width(self):
         from hq_codec import HQCodec,HQAudioLoss
         for sr in (12000,24000,48000):
-            m=HQCodec(sr=sr,noise_coherence="complex")
+            m=HQCodec(sr=sr,noise_coherence="complex",loss_profile="physical")
             n=((2*m.valid_margin+sr+m.hop-1)//m.hop)*m.hop
             x=torch.randn(1,2,n)*.02
             opt=torch.optim.AdamW(m.parameters(),lr=.0001)
-            y,kl=m(x);loss=HQAudioLoss(m)(x,y)+.005*kl
+            lossfn=HQAudioLoss(m)
+            self.assertEqual(lossfn.sub_scales,[32*sr//12000,64*sr//12000])
+            y,kl=m(x);loss=lossfn(x,y)+.005*kl
             loss.backward()
             torch.nn.utils.clip_grad_norm_(m.parameters(),5,error_if_nonfinite=True)
             opt.step()

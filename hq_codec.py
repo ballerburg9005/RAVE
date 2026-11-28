@@ -110,14 +110,17 @@ class HQDecoder(nn.Module):
         return torch.tanh(clean+(self.noise(h,offset) if noise else 0.))
 
 class HQCodec(nn.Module):
-    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real"):
+    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy"):
         super().__init__()
+        if loss_profile not in ("legacy","physical"):raise ValueError("Unknown loss profile")
+        self.loss_profile=loss_profile
         if sr not in RATIOS or depth not in (1,2,3) or upsample not in ("resize","transpose"):
             raise ValueError("Unsupported HQ configuration")
         self.sr,self.dim=sr,dim
         self.ratios=RATIOS[sr];self.hop=16*math.prod(self.ratios)
         self.config=dict(sr=sr,width=width,dim=dim,depth=depth,architecture=architecture,upsample=upsample)
         if noise_coherence!="real":self.config["noise_coherence"]=noise_coherence
+        if loss_profile!="legacy":self.config["loss_profile"]=loss_profile
         self.pqmf=PQMF()
         ds=[1,3,9][:depth]
         dilation=[ds,ds,ds,ds[:2]]
@@ -161,7 +164,8 @@ class HQAudioLoss(nn.Module):
         super().__init__()
         self.sr=ae.sr;self.margin=ae.valid_margin;self.pqmf=PQMF()
         self.scales=[128*ae.sr//12000,256*ae.sr//12000,512*ae.sr//12000,1024*ae.sr//12000]
-        for n in self.scales+[32,64]:
+        self.sub_scales=[n*ae.sr//12000 for n in (32,64)] if ae.loss_profile=="physical" else [32,64]
+        for n in sorted(set(self.scales+self.sub_scales)):
             self.register_buffer(f"w{n}",torch.hann_window(n))
         self.last={}
     def crop(self,x):
@@ -208,7 +212,7 @@ class HQAudioLoss(nn.Module):
             # structure that fullband STFT losses can underweight.
             aa,bb=self.pqmf(x),self.pqmf(y)
             sub=0.
-            for n in (32,64):
+            for n in self.sub_scales:
                 u,v=self.spec(aa,n).abs(),self.spec(bb,n).abs()
                 sub+=.5*(self.balanced(u,v,3e-5)+.5*(torch.log1p(u/3e-5)-torch.log1p(v/3e-5)).abs().mean())
             env=0.
