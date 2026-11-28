@@ -172,3 +172,10 @@ Each checkpoint joins the 3s, 6s and 12s previews into one stereo reference and 
 python asmr.py audit-codec pcm12 runs/audit-spatial --codec runs/codec12-spatial.pt --clips 3 --oracle-steps 60
 ```
 Run against a stable checkpoint (atomic checkpoint replacement means it is safe to load during training, but use the same snapshot for comparison). This does not update any weights. It compares encoder mean vs posterior sample, zero latent, direct PQMF roundtrip, channel swap, quarter-gain input and fractional-hop shift. The latent oracle optimizes individual codes with the decoder fixed; a large improvement suggests the encoder/regularization is limiting reconstruction; a small improvement is inconclusive (local optimization and decoder capacity are alternatives). Fixed-frequency noise bursts with known stereo delay/gain are OOD stress tests. Filterbank evidence separates coherent reconstruction and orthogonal output, measures modulation spectra and stride-locked residual hypotheses. No scalar is claimed to predict tingle efficacy. Automatic lightweight real-clip probes run at preview checkpoints; disable with --no-audit-previews. Explicit audit reports go in runs/<name>/report.json for Git reporting.
+
+### Latent information readout
+
+```sh
+python asmr.py probe-codec pcm12 runs/probe-spatial --codec runs/codec12-spatial.pt
+```
+Uses frozen encoder latents and a ridge regression trained on three 6-second clips per training recording, evaluated on separate held-out recordings. Targets include per-frame band energies, stereo ILD, complex covariance and flatness. Controls are source-preserving shuffled training latents and true source L/R energy only. Scores compare with predicting the training target mean; negative R² is possible. High readout accuracy means information is linearly accessible in the latents; low accuracy does not prove it is absent (nonlinear or longer-context readouts may help). No weights are modified. Both automatic audit snapshots and explicit probe reports are included in git push telemetry.

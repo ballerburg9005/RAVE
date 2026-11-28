@@ -23,7 +23,7 @@ SCALARS = {
     "peak_vram_gib","spatial_val","discriminator","adversarial","feature_matching",
 }
 PREFIXES = ("train/","validation/","performance/","spatial/","diverse_validation/",
-            "flow_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/")
+            "flow_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/","audit/")
 
 def git(*args, data=None):
     return subprocess.check_output(["git",*args],input=data).decode().strip()
@@ -179,11 +179,15 @@ def snapshot(root):
         # Do not include source titles, paths, config text, audio, checkpoints,
         # device serials, user names, or any arbitrary text from training logs.
         result[name]={"history":history(log),"tensorboard":tb_scalars(runs/"tensorboard"/name)}
+    audits={}
+    for folder in sorted(runs.glob("*-samples"),key=lambda p:p.stat().st_mtime,reverse=True)[:MAX_RUNS]:
+        q=read_json(folder/"audit-latest.json")
+        if q: audits[folder.name]=numeric_tree(q)
     evaluations={}
     for folder in sorted(runs.glob("*/report.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:8]:
         q=read_json(folder)
         if "clips" in q: evaluations[folder.parent.name]=numeric_tree(q)
-    return {"schema":2,"corpus":corpus_summary(root),"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    return {"schema":3,"codec_audits":audits,"corpus":corpus_summary(root),"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "code_commit":git("rev-parse","HEAD"),"runs":result}
 
 def publish(remote="origin"):

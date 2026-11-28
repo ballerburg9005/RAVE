@@ -46,6 +46,20 @@ class Tests(unittest.TestCase):
             info=json.loads((out/"preview-latest.json").read_text())
             self.assertEqual([v["combined_start_seconds"] for v in info["clips"]],[0,3.25,9.5])
 
+    def test_latent_probe(self):
+        from latent_probe import target_features, fit_readout, score
+        rng=np.random.default_rng(11)
+        x=rng.normal(0,.03,(2,4096))
+        names,features=target_features(x,12000,512)
+        self.assertEqual(features.shape,(8,len(names)))
+        self.assertTrue(np.isfinite(features).all())
+        a=rng.normal(size=(500,4));v=rng.normal(size=(100,4))
+        y=a@np.array([[1.,2.],[3.,1.],[-1.,.5],[.2,.4]])
+        w=v@np.array([[1.,2.],[3.,1.],[-1.,.5],[.2,.4]])
+        pred=fit_readout(a,y,v)
+        r2,corr,rmse=score(w,pred,y.mean(0))
+        self.assertTrue((r2>.99).all())
+
     def test_interventional_audit(self):
         from codec_audit import quick_probe, latent_oracle, fingerprint
         torch.manual_seed(13)
@@ -331,6 +345,8 @@ class Tests(unittest.TestCase):
             run("prepare",pcm,lat,"--codec",c,"--min-seconds",1,"--resume","--device","cpu")
             run("inspect-latents",lat,root/"latent-report.json")
             run("evaluate",pcm,root/"eval","--codec",c,"--seconds",1,"--clips",1,"--device","cpu")
+            run("probe-codec",pcm,root/"readout","--codec",c,"--seconds",.35,"--per-source",1,"--device","cpu")
+            self.assertIn("feature_readout",json.loads((root/"readout"/"report.json").read_text()))
             run("audit-codec",pcm,root/"audit","--codec",c,"--seconds",.35,"--clips",1,"--oracle-steps",2,"--device","cpu")
             self.assertIn("oracle",json.loads((root/"audit"/"report.json").read_text())["clips"]["clip_01"])
             run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",2,"--steps",1,"--codec",c,"--preview-steps",2,"--device","cpu")

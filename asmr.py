@@ -26,6 +26,7 @@ from prior_utils import EMA, flow_times, validate_flow, temporal_features
 from previews import choose_clips
 from acoustic_diagnostics import diagnose_pair
 from codec_audit import quick_probe, latent_oracle, synthetic_suite
+from latent_probe import analyze as analyze_latent_readout
 from refinement import MultiScaleCritic, refine_update
 import torch.nn.functional as F
 
@@ -999,6 +1000,20 @@ def generate(a):
         latent_file=p.with_suffix(".latents.npy").name))
 
 
+def probe_codec(a):
+    ae=load_codec(a.codec,a.device)
+    m,fingerprint=manifest(a.cache,"pcm-v1")
+    ck=torch.load(a.codec,map_location="cpu",weights_only=True)
+    if ck["cache"]!=fingerprint: raise ValueError("Probe requires original PCM cache")
+    n=frames(a.seconds)*HOP
+    tr,va=split_entries(m["entries"],n,a.seed,set(ck["holdout"]))
+    report=analyze_latent_readout(ae,a.cache,tr,va,a.seconds,a.per_source,a.seed,encode_blocks)
+    report.update(sample_rate=SR,hop=HOP,dim=DIM,step=ck["step"],clips={})
+    out=Path(a.output);out.mkdir(parents=True,exist_ok=True)
+    atomic_json(out/"report.json",report)
+    print(f"Saved {out/'report.json'}: {report['train_sources']} train / {report['holdout_sources']} held-out sources",flush=True)
+
+
 def audit_codec(a):
     ae=load_codec(a.codec,a.device)
     m,fingerprint=manifest(a.cache,"pcm-v1")
@@ -1216,6 +1231,9 @@ def main():
     q.add_argument("--no-audit-previews",dest="audit_previews",action="store_false")
     q.add_argument("--progress-every",type=positive,default=10); q.add_argument("--log-every",type=integer,default=20)
     q.add_argument("--logdir"); q.add_argument("--no-tensorboard",action="store_true"); q.add_argument("--resume",action="store_true")
+    q = command("probe-codec",probe_codec)
+    q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
+    q.add_argument("--seconds",type=positive,default=6); q.add_argument("--per-source",type=integer,default=3); q.add_argument("--seed",type=int,default=42)
     q = command("audit-codec",audit_codec)
     q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,default=1.3); q.add_argument("--clips",type=integer,default=3)
