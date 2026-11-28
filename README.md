@@ -67,3 +67,13 @@ pip install tensorboard
 tensorboard --logdir runs/tensorboard --port 6006
 ```
 Open http://localhost:6006. Scalars show total/reconstruction/KL or flow loss (every 20 optimizer steps), held-out validation, ETA and GPU memory. Audio shows original stereo reference and reconstructed or generated stereo clips at checkpoint intervals. TensorBoard playback uses clipped 16-bit WAV; original float WAV files are preserved for evaluation. Old metrics and preview WAVs are imported once when resuming a checkpoint without an existing event directory. Existing events past a resumed checkpoint are purged. --log-every changes scalar interval, --logdir overrides the run path, --no-tensorboard disables logging. Terminal ETA messages also show current training loss. Existing jobs must restart to use new code.
+
+## Evaluate and generate long sequences
+
+```sh
+python asmr.py evaluate pcm12 runs/evaluation12 --codec runs/codec12-b64.pt --seconds 15 --clips 6
+python asmr.py inspect-latents lat12 runs/latent-report.json
+python asmr.py train lat12 runs/prior12.pt --seconds 60 --minutes 90 --steps 100000 --codec runs/codec12-b64.pt
+python asmr.py generate runs/prior12.pt session.wav --codec runs/codec12-b64.pt --seconds 300 --overlap 20
+```
+Evaluation selects deterministic random held-out excerpts, reports waveform SNR, log spectral discrepancy, band energies, RMS/ILD and stereo correlation errors, and saves original/reconstruction pairs. Latent diagnostics estimate covariance effective rank, variance and frame-to-frame motion separately on train and holdout. Neither is a subjective ASMR score. New priors train on a mixture of unconditional and clean-prefix-conditioned flow matching. Generation of long sessions keeps the last 20 seconds of normalized latent context fixed at every flow step, appends only new frames, and decodes with overlapping context (not independent audio concatenation). Older prior checkpoints remain usable for short generation; continuation needs a new conditional prior. Codec checkpoints remain unchanged. No separate slow session planner or explicit receptive-state feedback model yet. `--unconditional` is an ablation for new runs. Longer generations are experimental and may drift or repeat.

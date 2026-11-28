@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import soundfile as sf
-from asmr import main, Prior, flow_loss, sample
+from asmr import main, Prior, flow_loss, sample, sample_session
 from codec import Codec, AudioLoss
 from artifacts import profile, opus_roundtrip
 from unittest.mock import patch
@@ -68,6 +68,18 @@ class Tests(unittest.TestCase):
         y=opus_roundtrip(x,sr,96)
         c=correlate(y[0],x[0],mode="full")
         self.assertLessEqual(abs(np.argmax(c)-(x.shape[-1]-1)),1)
+    def test_conditional_prior(self):
+        m=Prior(32,1,8,4,conditional=True)
+        x=torch.randn(2,16,8)
+        loss=flow_loss(m,x);loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        prefix=x[0,:4]
+        y=sample(m.eval(),16,2,1,'cpu',prefix)
+        self.assertTrue(torch.equal(y[:4],prefix))
+        z=sample_session(m,16,40,4,2,1,'cpu')
+        self.assertEqual(z.shape,(40,8))
+        self.assertTrue(torch.isfinite(z).all())
+
     def test_prior(self):
         m=Prior(32,1,8,4)
         x=torch.randn(2,16,8)
@@ -94,6 +106,8 @@ class Tests(unittest.TestCase):
             run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",2,"--resume","--degraded",root/"degraded","--degrade-prob",1,"--device","cpu")
             run("reconstruct",source/"0.wav",root/"recon.wav","--codec",c,"--seconds",1,"--device","cpu")
             run("prepare",pcm,lat,"--codec",c,"--min-seconds",1,"--device","cpu")
+            run("inspect-latents",lat,root/"latent-report.json")
+            run("evaluate",pcm,root/"eval","--codec",c,"--seconds",1,"--clips",1,"--device","cpu")
             run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",2,"--steps",1,"--codec",c,"--preview-steps",2,"--device","cpu")
             self.assertTrue((root/"prior-samples"/"step-1.wav").exists())
             run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",2,"--steps",2,"--resume","--device","cpu")

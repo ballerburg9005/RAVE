@@ -20,6 +20,7 @@ from codec import Codec, AudioLoss
 from artifacts import profile, opus_roundtrip
 from progress import Progress
 from monitor import Monitor
+from evaluation import audio_metrics, latent_report
 import torch.nn.functional as F
 
 SR, HOP, DIM = 12000, 512, 32  # preview defaults; manifests/checkpoints set runtime geometry
@@ -113,6 +114,31 @@ def decode(ae, z):
     return x[0].float().cpu().numpy().T
 
 
+def encode_blocks(ae,x,block_seconds=10):
+    n=x.shape[-1]//HOP
+    if n<1: raise ValueError("Audio too short")
+    block=frames(block_seconds)
+    context=64
+    parts=[]
+    for i in range(0,n,block):
+        lo=max(0,i-context); hi=min(n,i+block+context)
+        z=encode(ae,torch.as_tensor(np.array(x[:,lo*HOP:hi*HOP],copy=True)))
+        parts.append(z[:,i-lo:min(n,i+block)-lo])
+    return np.concatenate(parts,axis=1)
+
+
+def decode_blocks(ae,z,block_seconds=10):
+    n=z.shape[-1]
+    block=frames(block_seconds)
+    context=64
+    parts=[]
+    for i in range(0,n,block):
+        lo=max(0,i-context);hi=min(n,i+block+context)
+        y=decode(ae,z[:,lo:hi])
+        parts.append(y[(i-lo)*HOP:(min(n,i+block)-lo)*HOP])
+    return np.concatenate(parts,axis=0)
+
+
 def write_audio(path, x):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -135,8 +161,8 @@ def reconstruct(a):
         x, _ = next(chunks)
     finally:
         chunks.close()
-    z = encode(ae, x)
-    y = decode(ae, z)
+    z = encode_blocks(ae, x.numpy())
+    y = decode_blocks(ae, z)
     n = min(len(y), x.shape[-1], round(a.seconds * SR))
     write_audio(a.output, y[:n])
     original = Path(a.output).with_suffix(".reference.wav")
@@ -292,7 +318,7 @@ def doctor(a):
     sync();rate=a.steps/max(time.monotonic()-start,1e-6)
     print(f"Codec: {sum(p.numel() for p in ae.parameters()):,} params; {rate:.2f} synthetic steps/s; estimated {rate*10800:,.0f} updates in 3h (excludes data/checkpoints)")
     del ae,opt,lossfn,x
-    model=Prior(a.prior_width,a.prior_layers,DIM,a.patch).to(a.device)
+    model=Prior(a.prior_width,a.prior_layers,DIM,a.patch,conditional=True).to(a.device)
     n=math.ceil(frames(a.context)/a.patch)*a.patch
     x=torch.randn(a.prior_batch,n,DIM,device=a.device)
     opt=torch.optim.AdamW(model.parameters(),lr=3e-4)
@@ -423,9 +449,7 @@ def prepare(a):
     if out.exists() and any(out.iterdir()): raise ValueError("Use new empty latent cache")
     out.mkdir(parents=True,exist_ok=True)
     rows=[]
-    # Blockwise encoding with context; no resets in the saved chronological sequence.
-    block=frames(10)
-    context=32
+    # Blockwise encoding with context; preserve chronological order.
     eligible=[row for row in m["entries"] if row["frames"]//HOP>=frames(a.min_seconds)]
     started=time.monotonic()
     progress=Progress(0,len(eligible),started,interval=10)
@@ -433,13 +457,8 @@ def prepare(a):
         pcm=np.load(Path(a.input)/row["file"],mmap_mode="r")
         n=pcm.shape[-1]//HOP
         if n<frames(a.min_seconds): continue
-        parts=[]
-        for i in range(0,n,block):
-            lo=max(0,i-context); hi=min(n,i+block+context)
-            x=torch.from_numpy(np.array(pcm[:,lo*HOP:hi*HOP]))
-            z=encode(ae,x)
-            parts.append(z[:,i-lo:min(n,i+block)-lo])
-        z=np.concatenate(parts,axis=1)
+        z=encode_blocks(ae,pcm)
+        if np.abs(z).max()>np.finfo(np.float16).max: raise RuntimeError("Latents exceed float16 range")
         np.save(out/row["file"],z.astype(np.float16))
         rows.append(dict(row,frames=n))
         progress.report(len(rows),force=len(rows)==len(eligible))
@@ -512,11 +531,13 @@ def embedding(t, width):
 
 
 class Prior(nn.Module):
-    def __init__(self, width=128, layers=4, dim=32, patch=4):
+    def __init__(self, width=128, layers=4, dim=32, patch=4, conditional=False):
         super().__init__()
         if width % 32 or layers < 1:
             raise ValueError("Width must be a positive multiple of 32; layers >= 1")
         self.width,self.dim,self.patch = width,dim,patch
+        self.conditional=conditional
+        if conditional: self.mask_embedding=nn.Linear(1,width,bias=False)
         self.input = nn.Linear(dim*patch, width)
         self.time = nn.Sequential(nn.Linear(width,width), nn.SiLU(), nn.Linear(width,width))
         self.blocks = nn.Sequential(*[nn.TransformerEncoderLayer(
@@ -524,12 +545,16 @@ class Prior(nn.Module):
             batch_first=True, norm_first=True) for _ in range(layers)])
         self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width,dim*patch))
 
-    def forward(self, x, t):
+    def forward(self, x, t, known=None):
         b,n,d=x.shape
         if n%self.patch: raise ValueError("Prior length must align to patch size")
         x=x.reshape(b,n//self.patch,d*self.patch)
         pos = embedding(torch.arange(x.shape[1], device=x.device), self.width)
         h = self.input(x) + pos[None] + self.time(embedding(t*1000,self.width))[:,None]
+        if self.conditional:
+            mask=torch.zeros((b,n),device=x.device) if known is None else known.float()
+            h=h+self.mask_embedding(mask.reshape(b,n//self.patch,self.patch).mean(-1,keepdim=True))
+        elif known is not None: raise ValueError("Checkpoint does not support prefix conditioning")
         return self.output(self.blocks(h)).reshape(b,n,d)
 
 
@@ -537,7 +562,20 @@ def flow_loss(model, x, generator=None):
     t = torch.rand(x.shape[0], device=x.device, generator=generator)
     noise = torch.randn(x.shape, device=x.device, generator=generator)
     mix = x*(1-t[:,None,None]) + noise*t[:,None,None]
-    return (model(mix,t).float()-(noise-x)).square().mean()
+    if not model.conditional:
+        return (model(mix,t).float()-(noise-x)).square().mean()
+    # Half unconditional, half clean-prefix conditional. Only unknown frames
+    # contribute to velocity loss. Prefix lengths align with model patches.
+    b,n,d=x.shape
+    patches=n//model.patch
+    lo=max(1,patches//4); hi=max(lo+1,3*patches//4+1)
+    prefix=torch.randint(lo,hi,(b,),device=x.device,generator=generator)*model.patch
+    prefix=prefix.clamp(max=n-model.patch)
+    prefix=prefix*(torch.rand(b,device=x.device,generator=generator)<.5)
+    known=torch.arange(n,device=x.device)[None,:]<prefix[:,None]
+    mix=torch.where(known[...,None],x,mix)
+    error=(model(mix,t,known).float()-(noise-x)).square()
+    return (error*(~known[...,None])).sum()/((~known).sum()*d).clamp_min(1)
 
 
 def save_checkpoint(path, data):
@@ -561,7 +599,12 @@ def train(a):
     tr, va = split_entries(rows,n,a.seed,set(m["holdout"]))
     mean,std = stats(a.cache,tr)
     mean,std = mean.to(a.device),std.to(a.device)
-    config = dict(width=a.width,layers=a.layers,dim=DIM,patch=a.patch)
+    config = dict(width=a.width,layers=a.layers,dim=DIM,patch=a.patch,conditional=not a.unconditional)
+    if a.resume:
+        old=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
+        if "conditional" not in old["config"]: config.pop("conditional")
+        else: config["conditional"]=old["config"]["conditional"]
+        del old
     model = Prior(**config).to(a.device)
     opt = torch.optim.AdamW(model.parameters(),lr=a.lr)
     train_set = Windows(a.cache,tr,n,a.seed+1)
@@ -640,13 +683,38 @@ def train(a):
 
 
 @torch.inference_mode()
-def sample(model,n,steps,seed,device):
+def sample(model,n,steps,seed,device,prefix=None):
     g = torch.Generator(device=device).manual_seed(seed)
     x = torch.randn((1,n,model.dim),generator=g,device=device)
+    known=None
+    if prefix is not None:
+        if not model.conditional: raise ValueError("Continuation requires a prefix-conditioned prior")
+        if prefix.ndim!=2 or prefix.shape[1]!=model.dim or not 0<prefix.shape[0]<n or prefix.shape[0]%model.patch:
+            raise ValueError("Prefix must be patch-aligned and shorter than context")
+        known=torch.arange(n,device=device)[None,:]<prefix.shape[0]
+        prefix=prefix.to(device)
+        x[0,:len(prefix)]=prefix
     for i in range(steps,0,-1):
         t = torch.full((1,),i/steps,device=device)
-        x = x-model(x,t)/steps
+        velocity=model(x,t,known) if known is not None else model(x,t)
+        x = x-velocity/steps
+        if prefix is not None: x[0,:len(prefix)]=prefix
     return x[0]
+
+
+@torch.inference_mode()
+def sample_session(model,context,total,overlap,steps,seed,device):
+    if total<=context: return sample(model,context,steps,seed,device)[:total]
+    if not model.conditional: raise ValueError("Long generation requires a prefix-conditioned prior; retrain prior only")
+    if not 0<overlap<context or overlap%model.patch: raise ValueError("Invalid continuation overlap")
+    first=sample(model,context,steps,seed,device)
+    parts=[first]; length=context; previous=first; i=1
+    while length<total:
+        current=sample(model,context,steps,seed+i,device,previous[-overlap:])
+        fresh=current[overlap:]
+        parts.append(fresh);length+=len(fresh);previous=current;i+=1
+        print(f"Generated {min(length,total)}/{total} latent frames",flush=True)
+    return torch.cat(parts,0)[:total]
 
 
 def generate(a):
@@ -655,26 +723,67 @@ def generate(a):
     if file_hash(a.codec)!=ck["codec_hash"]: raise ValueError("Prior requires exact codec checkpoint used for caching")
     if ck["step"] < 1:
         raise ValueError("Checkpoint has no training updates")
-    if a.seconds is not None and frames(a.seconds)>ck["frames"]:
-        raise ValueError("Cannot generate beyond trained context; train a longer prior")
     model = Prior(**ck["config"]).to(a.device)
     model.load_state_dict(ck["model"])
     model.eval()
-    x = sample(model,ck["frames"],a.steps,a.seed,a.device)
-    z = (x*ck["std"]+ck["mean"]).T.cpu().numpy()
+    context=ck["frames"]
+    total=frames(a.seconds) if a.seconds is not None else context
+    overlap=max(model.patch,min(context-model.patch,round(a.overlap*SR/HOP/model.patch)*model.patch))
+    x=sample_session(model,context,total,overlap,a.steps,a.seed,a.device)
+    z=(x*ck["std"]+ck["mean"]).T.cpu().numpy()
     del model,ck
     if not np.isfinite(z).all():
         raise RuntimeError("Nonfinite generated latents")
     ae = load_codec(a.codec,a.device)
-    y = decode(ae,z)
+    y = decode_blocks(ae,z)
     if a.seconds is not None:
         y = y[:round(a.seconds*SR)]
     p = Path(a.output)
     write_audio(p,y)
     np.save(p.with_suffix(".latents.npy"),z)
     atomic_json(p.with_suffix(".json"),dict(codec="rave-offline-v1",codec_hash=file_hash(a.codec),hop=HOP,sample_rate=SR,
-        seconds=len(y)/SR,seed=a.seed,sampling_steps=a.steps,checkpoint=str(Path(a.checkpoint).resolve()),
+        seconds=len(y)/SR,seed=a.seed,sampling_steps=a.steps,context_frames=context,continuation_overlap_frames=overlap if total>context else 0,checkpoint=str(Path(a.checkpoint).resolve()),
         latent_file=p.with_suffix(".latents.npy").name))
+
+
+def evaluate(a):
+    ae=load_codec(a.codec,a.device)
+    m,fingerprint=manifest(a.cache,"pcm-v1")
+    ck=torch.load(a.codec,map_location="cpu",weights_only=True)
+    if ck["cache"]!=fingerprint: raise ValueError("Evaluation requires the original PCM cache")
+    out=Path(a.output);out.mkdir(parents=True,exist_ok=True)
+    n=frames(a.seconds)*HOP
+    eligible=[r for r in m["entries"] if r["source"] in ck["holdout"] and r["frames"]>=n]
+    by_source={}
+    for row in eligible: by_source.setdefault(row["source"],[]).append(row)
+    if not by_source: raise ValueError("No held-out recording long enough; reduce --seconds")
+    rng=random.Random(a.seed)
+    sources=sorted(by_source)
+    reports=[]
+    for i in range(a.clips):
+        source=sources[i%len(sources)]
+        row=rng.choice(by_source[source])
+        pcm=np.load(Path(a.cache)/row["file"],mmap_mode="r")
+        offset=rng.randrange(pcm.shape[-1]-n+1)
+        ref=np.array(pcm[:,offset:offset+n]).T
+        z=encode_blocks(ae,ref.T)
+        rec=decode_blocks(ae,z)
+        tag=f"clip-{i+1:02d}"
+        write_audio(out/(tag+".reference.wav"),ref)
+        write_audio(out/(tag+".reconstruction.wav"),rec)
+        q=audio_metrics(ref,rec,SR)
+        reports.append(dict(clip=tag,source=source,start_seconds=(row["offset_samples"]+offset)/SR,**q))
+        print(f"{tag}: waveform SNR={q['snr_db']:.2f} dB; stereo ILD error={q['ild_error_db']:.2f} dB",flush=True)
+    atomic_json(out/"report.json",dict(sample_rate=SR,codec_hash=file_hash(a.codec),clips=reports,
+        average={k:float(np.mean([r[k] for r in reports])) for k in ("snr_db","ild_error_db","rms_error_db","stereo_correlation_error","spectral_log_error_db")}))
+    print(f"Saved {out/'report.json'}; listen to paired clips, not just metrics")
+
+
+def inspect_latents(a):
+    m,_=read_cache(a.cache)
+    report=latent_report(a.cache,m)
+    atomic_json(Path(a.output),report)
+    print(f"Latent effective rank: {report['train']['effective_rank']:.2f}/{DIM}; held-out: {report['holdout']['effective_rank']:.2f}/{DIM}")
 
 
 def mark(a):
@@ -762,6 +871,11 @@ def main():
     q.add_argument("--logdir",help="Override default run-specific TensorBoard directory")
     q.add_argument("--no-tensorboard",action="store_true")
     q.add_argument("--resume",action="store_true")
+    q = command("evaluate",evaluate)
+    q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
+    q.add_argument("--seconds",type=positive,default=15); q.add_argument("--clips",type=integer,default=6); q.add_argument("--seed",type=int,default=42)
+    q = command("inspect-latents",inspect_latents,False)
+    q.add_argument("cache"); q.add_argument("output")
     q = command("prepare",prepare)
     q.add_argument("input"); q.add_argument("cache")
     q.add_argument("--codec",required=True)
@@ -776,6 +890,7 @@ def main():
     q.add_argument("--patch",type=integer,default=4)
     q.add_argument("--codec",help="Exact codec checkpoint; enables periodic generated audio previews")
     q.add_argument("--preview-steps",type=integer,default=16)
+    q.add_argument("--unconditional",action="store_true",help="Disable prefix conditioning for baseline comparison")
     q.add_argument("--batch",type=integer,default=4)
     q.add_argument("--lr",type=positive,default=3e-4)
     q.add_argument("--every",type=integer,default=100)
@@ -789,6 +904,7 @@ def main():
     q.add_argument("checkpoint"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive)
     q.add_argument("--steps",type=integer,default=32)
+    q.add_argument("--overlap",type=positive,default=20,help="Known prefix seconds for long continuation")
     q.add_argument("--seed",type=int,default=42)
     q = command("mark",mark,False)
     q.add_argument("audio"); q.add_argument("time",type=float)
