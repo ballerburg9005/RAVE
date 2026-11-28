@@ -63,6 +63,7 @@ class Tests(unittest.TestCase):
                 sf.write(source/f"{i}.wav",np.random.default_rng(i).normal(0,.03,(60000,2)),12000,subtype="FLOAT")
             pcm=root/"pcm";lat=root/"lat";c=root/"hq.pt";p=root/"prior.pt";ref=root/"refined.pt"
             run("ingest",source,pcm)
+            run("doctor","--architecture","hq","--width",4,"--dim",8,"--depth",1,"--batch",1,"--steps",1,"--crop",4,"--cache",pcm,"--context",1,"--prior-width",32,"--prior-layers",1,"--prior-batch",1,"--phase2","--device","cpu")
             args=["--architecture","hq","--width",4,"--dim",8,"--depth",1,"--seconds",4,"--batch",1,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu"]
             run("train-codec",pcm,c,*args,"--steps",1)
             first=torch.load(c,map_location="cpu",weights_only=True)
@@ -97,6 +98,8 @@ class Tests(unittest.TestCase):
                 y=m.decode(z);again=m.decode(z)
                 self.assertTrue(torch.equal(y,again))
                 self.assertFalse(torch.equal(y,m.decode(z,noise=False)))
+            from codec_audit import quick_probe
+            self.assertIn("noise_branch",quick_probe(m,x[:1]))
             a,b=augment_stereo(x,x)
             self.assertTrue(torch.equal(a,b))
     def test_hq_critics(self):

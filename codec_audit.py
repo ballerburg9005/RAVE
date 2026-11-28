@@ -90,7 +90,7 @@ def quick_probe(ae,x):
     b=stereo_np(shifted)[k+crop:len(base)-crop]
     pq=ae.pqmf.inverse(ae.pqmf(x))
     q=stereo_np(pq)
-    return dict(latent=dict(mean_rms=float(mu.square().mean().sqrt()),posterior_std_mean=float(torch.exp(.5*logvar).mean()),
+    result=dict(latent=dict(mean_rms=float(mu.square().mean().sqrt()),posterior_std_mean=float(torch.exp(.5*logvar).mean()),
         posterior_std_per_dim=torch.exp(.5*logvar).mean((0,2)).cpu().tolist(),
         temporal_std_per_dim=mu.std(dim=-1,unbiased=False).mean(0).cpu().tolist()),
         original=measure(src,base,sr,hop),posterior_sample=measure(src,stereo_np(sampled),sr,hop),
@@ -100,6 +100,14 @@ def quick_probe(ae,x):
         quarter_gain_equivariance_error_db=error_db(base,stereo_np(quieter)),
         fractional_hop_equivariance_error_db=error_db(a,b) if len(a) else None,
         frequency_fingerprint=fingerprint(src,base,sr,hop))
+    if hasattr(ae.decoder,"noise"):
+        clean=stereo_np(ae.decode(mu,noise=False))
+        difference=base-clean
+        result["noise_branch"]=dict(without_noise=measure(src,clean,sr,hop),
+            noise_component_dbfs=db(np.mean(difference.astype(np.float64)**2,axis=0)).tolist(),
+            noise_fraction_of_output_power=(np.mean(difference.astype(np.float64)**2,axis=0)/np.maximum(np.mean(base.astype(np.float64)**2,axis=0),1e-12)).tolist(),
+            noise_off_fingerprint=fingerprint(src,clean,sr,hop))
+    return result
 
 def latent_oracle(ae,x,steps=60):
     """Optimize only an individual latent with frozen model parameters.

@@ -328,19 +328,31 @@ def doctor(a):
     geometry(ae.sr,ae.hop,ae.dim)
     n=frames(a.crop if a.crop is not None else (4. if isinstance(ae,HQCodec) else 1.3))*HOP
     codec_crop=n
+    real_windows=None
+    if a.cache:
+        m,_=manifest(a.cache,"pcm-v1")
+        if m["sample_rate"]!=a.rate:raise ValueError("Cache rate differs from --rate")
+        tr,va=split_entries(m["entries"],n,42)
+        real_windows=Windows(a.cache,tr,n,43)
+    if isinstance(ae,HQCodec) and n<2*ae.valid_margin+SR//4:
+        raise ValueError(f"HQ crop too short: need {(2*ae.valid_margin+SR//4)/SR:.2f}s or more")
     # Distinct stereo signals with transients, not an ASMR quality benchmark.
     x=torch.randn(a.batch,2,n,device=a.device)*.03
     lossfn=build_loss(ae)
-    opt=torch.optim.AdamW(ae.parameters(),lr=3e-4)
+    opt=torch.optim.AdamW(ae.parameters(),lr=1e-4 if isinstance(ae,HQCodec) else 3e-4)
+    beta=.005 if isinstance(ae,HQCodec) else 1e-4
+    if a.device.startswith("cuda"):torch.cuda.reset_peak_memory_stats(a.device)
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
     def sync():
         if a.device.startswith("cuda"): torch.cuda.synchronize(a.device)
-    def codec_step():
+    def codec_step(real=False):
+        data=real_windows.batch(a.batch).transpose(1,2).contiguous().to(a.device) if real else x
+        if isinstance(ae,HQCodec):data,_=augment_stereo(data,data)
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
-            y,kl=ae(x)
-        loss=lossfn(x,y)+1e-4*kl
-        if y.shape!=x.shape or not torch.isfinite(loss): raise RuntimeError("Codec shape/finite check failed")
+            y,kl=ae(data)
+        loss=lossfn(data,y)+beta*kl
+        if y.shape!=data.shape or not torch.isfinite(loss): raise RuntimeError("Codec shape/finite check failed")
         loss.backward()
         nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
         opt.step()
@@ -349,7 +361,31 @@ def doctor(a):
     for _ in range(a.steps): codec_step()
     sync();rate=a.steps/max(time.monotonic()-start,1e-6)
     print(f"Codec: {sum(p.numel() for p in ae.parameters()):,} params; {rate:.2f} synthetic steps/s; estimated {rate*10800:,.0f} updates in 3h (excludes data/checkpoints)")
-    del ae,opt,lossfn,x
+    if a.device.startswith("cuda"): print(f"Codec peak allocated VRAM: {torch.cuda.max_memory_allocated(a.device)/2**30:.2f} GiB")
+    if real_windows is not None:
+        for _ in range(2):codec_step(True)
+        sync();start=time.monotonic()
+        for _ in range(a.steps):codec_step(True)
+        sync();rate=a.steps/max(time.monotonic()-start,1e-6)
+        print(f"Real PCM codec: {rate:.2f} steps/s including disk sampling and transfers; {rate*10800:,.0f} updates in 3h (excludes periodic previews)",flush=True)
+    if a.phase2:
+        del opt
+        ae.eval().requires_grad_(False);ae.decoder.requires_grad_(True)
+        critic=(HQCritic(16,SR) if isinstance(ae,HQCodec) else MultiScaleCritic(16)).to(a.device)
+        g=torch.optim.AdamW(ae.decoder.parameters(),lr=1e-4);d=torch.optim.AdamW(critic.parameters(),lr=1e-4)
+        if a.device.startswith("cuda"):torch.cuda.reset_peak_memory_stats(a.device)
+        def adversarial_step():
+            data=real_windows.batch(a.batch).transpose(1,2).contiguous().to(a.device) if real_windows is not None else x
+            refine_update(ae,critic,data,g,d,lossfn,.1,5. if isinstance(ae,HQCodec) else 1.)
+        adversarial_step();sync();start=time.monotonic()
+        for _ in range(a.steps):adversarial_step()
+        sync();rate=a.steps/max(time.monotonic()-start,1e-6)
+        print(f"Phase 2: {rate:.2f} steps/s (D and G each step)",flush=True)
+        if a.device.startswith("cuda"):print(f"Phase 2 peak allocated VRAM: {torch.cuda.max_memory_allocated(a.device)/2**30:.2f} GiB")
+        del critic,g,d
+    else:del opt
+    del ae,lossfn,x
+    if a.device.startswith("cuda"):torch.cuda.reset_peak_memory_stats(a.device)
     arch=a.prior_arch or ("dit" if a.architecture=="hq" else "legacy")
     model=build_prior(prior_config(arch,a.prior_width,a.prior_layers,DIM,a.patch,True)).to(a.device)
     n=math.ceil(frames(a.context)/a.patch)*a.patch
@@ -368,7 +404,7 @@ def doctor(a):
     for _ in range(a.steps): prior_step()
     sync();rate=a.steps/max(time.monotonic()-start,1e-6)
     print(f"Prior: {sum(p.numel() for p in model.parameters()):,} params; {n} frames; {n//a.patch} tokens; {rate:.2f} synthetic steps/s; estimated {rate*5400:,.0f} updates in 90min")
-    if a.device.startswith("cuda"): print(f"Peak allocated VRAM: {torch.cuda.max_memory_allocated(a.device)/2**30:.2f} GiB")
+    if a.device.startswith("cuda"): print(f"Prior peak allocated VRAM: {torch.cuda.max_memory_allocated(a.device)/2**30:.2f} GiB")
     if a.cache:
         m,_=manifest(a.cache,"pcm-v1")
         if m["sample_rate"]!=a.rate: raise ValueError("Cache rate differs from --rate")
@@ -1404,7 +1440,8 @@ def main():
     q.add_argument("--prior-batch",type=integer,default=4)
     q.add_argument("--patch",type=integer,default=4)
     q.add_argument("--steps",type=integer,default=10)
-    q.add_argument("--cache")
+    q.add_argument("--cache",help="Also benchmark actual PCM batches")
+    q.add_argument("--phase2",action="store_true",help="Benchmark adversarial refinement as well")
     q = command("reconstruct",reconstruct)
     q.add_argument("input"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,default=30)
