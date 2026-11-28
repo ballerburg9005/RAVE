@@ -326,7 +326,7 @@
       }
     }
   },
-  "created_utc": "2026-11-28T19:43:32.615605+00:00",
+  "created_utc": "2026-11-28T19:46:36.023547+00:00",
   "code_commit": "3522d8dcd6dba7c0866b2b4d975fb9c86b253c0c",
   "runs": {
     "codec12-spatial": {
@@ -9652,7 +9652,7 @@
         "snr_db": 5.5979355012290455,
         "rms_error_db": -0.8579257027346827,
         "ild_error_db": 1.561237845373654,
-        "stereo_correlation_error": 0.5118558273588893,
+        "stereo_correlation_error": 0.511855827358889,
         "spectral_log_error_db": 6.327974288637257,
         "reference_peak": 0.8025236129760742,
         "reconstruction_peak": 0.5505035519599915,
@@ -9661,8 +9661,8 @@
             "low_hz": 0,
             "high_hz": 2000,
             "reference_db": -32.615758692094445,
-            "reconstruction_db": -33.45014800264619,
-            "difference_db": -0.8343893105517424
+            "reconstruction_db": -33.450148002646195,
+            "difference_db": -0.8343893105517495
           },
           {
             "low_hz": 2000,
@@ -9682,7 +9682,7 @@
       },
       "diagnostics": {
         "summary": {
-          "envelope_correlation": 0.9833960523218473,
+          "envelope_correlation": 0.9833960523218478,
           "fine_structure_correlation": 0.8528045679941048,
           "coherence_error": 0.07191378463808812,
           "excess_grid_modulation_db": 3.1291979543161212,
@@ -9708,7 +9708,7 @@
           {
             "lag_samples": 1,
             "lag_ms": 0.08333333333333333,
-            "correlation": 0.15905030913111742
+            "correlation": 0.15905030913111734
           }
         ],
         "bands": [
@@ -9747,8 +9747,8 @@
               -5.27104231402415,
               -4.367719445336295
             ],
-            "envelope_correlation": 0.9588395036182106,
-            "coherence_error": 0.13695184112755562,
+            "envelope_correlation": 0.9588395036182108,
+            "coherence_error": 0.1369518411275556,
             "reference_flatness": 0.6518273720491783,
             "reconstruction_flatness": 0.6649690086772386
           },
@@ -9767,7 +9767,7 @@
               -6.805932552874072,
               -8.262263698810711
             ],
-            "envelope_correlation": 0.9394212783129902,
+            "envelope_correlation": 0.9394212783129898,
             "coherence_error": 0.15648563726374054,
             "reference_flatness": 0.7096206025876848,
             "reconstruction_flatness": 0.9034738844360948
@@ -9787,7 +9787,7 @@
               -2.9196450080305425,
               -5.22262689118025
             ],
-            "envelope_correlation": 0.9606647383645679,
+            "envelope_correlation": 0.9606647383645682,
             "coherence_error": 0.1687821929161294,
             "reference_flatness": 0.8823280023517834,
             "reconstruction_flatness": 0.9444393832637499
@@ -9807,7 +9807,7 @@
               -4.593789358441917,
               -12.581524346919386
             ],
-            "envelope_correlation": 0.9754908292803688,
+            "envelope_correlation": 0.975490829280369,
             "coherence_error": 0.31175129765653675,
             "reference_flatness": 0.6191953512373045,
             "reconstruction_flatness": 0.8386162772444421
@@ -10049,8 +10049,8 @@
         "snr_db": 5.815292317478942,
         "rms_error_db": -0.9122995237291533,
         "ild_error_db": 0.15864085574359166,
-        "stereo_correlation_error": 0.07357272084122614,
-        "spectral_log_error_db": 3.343075925161969,
+        "stereo_correlation_error": 0.07357272084122608,
+        "spectral_log_error_db": 3.3430759251619695,
         "reference_peak": 0.7902361750602722,
         "reconstruction_peak": 0.24817641079425812,
         "bands": [
@@ -10065,8 +10065,8 @@
             "low_hz": 2000,
             "high_hz": 5000,
             "reference_db": -52.65941533837808,
-            "reconstruction_db": -56.56314927940248,
-            "difference_db": -3.9037339410243987
+            "reconstruction_db": -56.563149279402495,
+            "difference_db": -3.903733941024413
           },
           {
             "low_hz": 5000,
@@ -10079,9 +10079,9 @@
       },
       "diagnostics": {
         "summary": {
-          "envelope_correlation": 0.9568986415408404,
-          "fine_structure_correlation": 0.8599565486421888,
-          "coherence_error": 0.12719010069444805,
+          "envelope_correlation": 0.9568986415408406,
+          "fine_structure_correlation": 0.8599565486421867,
+          "coherence_error": 0.12719010069444803,
           "excess_grid_modulation_db": -8.60976307768184,
           "reference_grid_modulation": 19.710425850972424,
           "reconstruction_grid_modulation": 2.714686594456226,
@@ -10100,12 +10100,12 @@
           {
             "lag_samples": -2,
             "lag_ms": -0.16666666666666666,
-            "correlation": 0.9287542450694295
+            "correlation": 0.9287542450694293
           },
           {
             "lag_samples": -7,
             "lag_ms": -0.5833333333333334,
-            "correlation": 0.7543154736994395
+            "correlation": 0.754315473699439
           }
         ],
         "bands": [
@@ -10124,8 +10124,8 @@
               -0.7608439670787774,
               -0.09067026100647269
             ],
-            "envelope_correlation": 0.9898050613339348,
-            "coherence_error": 0.07656829446736302,
+            "envelope_correlation": 0.9898050613339344,
+            "coherence_error": 0.07656829446736303,
             "reference_flatness": 0.155658722148121,
             "reconstruction_flatness": 0.1741776568700822
           },
@@ -10145,7 +10145,7 @@
               2.432422748343047
             ],
             "envelope_correlation": 0.8832014137341512,
-            "coherence_error": 0.3844558173972694,
+            "coherence_error": 0.3844558173972693,
             "reference_flatness": 0.8033941402241604,
             "reconstruction_flatness": 0.7742211314463859
           },
@@ -10184,7 +10184,7 @@
               -4.051791829643481,
               -5.042414649434072
             ],
-            "envelope_correlation": 0.9794701113254359,
+            "envelope_correlation": 0.9794701113254356,
             "coherence_error": 0.5274213860263788,
             "reference_flatness": 0.9300665918224034,
             "reconstruction_flatness": 0.9370476907715202
@@ -10205,7 +10205,7 @@
               -3.2049479607307703
             ],
             "envelope_correlation": 0.9863700893120246,
-            "coherence_error": 0.3671333047136099,
+            "coherence_error": 0.36713330471360994,
             "reference_flatness": 0.7996356305375008,
             "reconstruction_flatness": 0.8055529369055519
           }
@@ -10656,8 +10656,8 @@
         "snr_db": 3.3873775121790786,
         "rms_error_db": -1.2929776318707198,
         "ild_error_db": 0.6503656442102042,
-        "stereo_correlation_error": 0.06955338494079592,
-        "spectral_log_error_db": 3.2788432204591436,
+        "stereo_correlation_error": 0.06955338494079598,
+        "spectral_log_error_db": 3.278843220459143,
         "reference_peak": 1.0918110609054565,
         "reconstruction_peak": 0.5695707201957703,
         "bands": [
@@ -10671,24 +10671,24 @@
           {
             "low_hz": 2000,
             "high_hz": 5000,
-            "reference_db": -61.35964131436795,
+            "reference_db": -61.35964131436796,
             "reconstruction_db": -62.40423645694495,
-            "difference_db": -1.044595142577002
+            "difference_db": -1.0445951425769877
           },
           {
             "low_hz": 5000,
             "high_hz": 6000.0,
-            "reference_db": -68.6343990722124,
+            "reference_db": -68.63439907221242,
             "reconstruction_db": -71.08022805251287,
-            "difference_db": -2.445828980300462
+            "difference_db": -2.4458289803004476
           }
         ]
       },
       "diagnostics": {
         "summary": {
-          "envelope_correlation": 0.9593736099734839,
-          "fine_structure_correlation": 0.7451161176732825,
-          "coherence_error": 0.10126636040408171,
+          "envelope_correlation": 0.9593736099734835,
+          "fine_structure_correlation": 0.7451161176732798,
+          "coherence_error": 0.1012663604040817,
           "excess_grid_modulation_db": -3.0981231585594102,
           "reference_grid_modulation": 9.246737924727656,
           "reconstruction_grid_modulation": 4.530813986393614,
@@ -10707,12 +10707,12 @@
           {
             "lag_samples": -2,
             "lag_ms": -0.16666666666666666,
-            "correlation": 0.9090322976181284
+            "correlation": 0.9090322976181286
           },
           {
             "lag_samples": 1,
             "lag_ms": 0.08333333333333333,
-            "correlation": 0.6794693678454251
+            "correlation": 0.6794693678454246
           }
         ],
         "bands": [
@@ -10731,8 +10731,8 @@
               -0.69373021391295,
               0.07725077783292988
             ],
-            "envelope_correlation": 0.9933897332033178,
-            "coherence_error": 0.10880135799798299,
+            "envelope_correlation": 0.9933897332033181,
+            "coherence_error": 0.10880135799798296,
             "reference_flatness": 0.4940228220302877,
             "reconstruction_flatness": 0.4378123952714649
           },
@@ -10772,7 +10772,7 @@
               -4.585453918442514
             ],
             "envelope_correlation": 0.9226230026769794,
-            "coherence_error": 0.022333679514952593,
+            "coherence_error": 0.02233367951495259,
             "reference_flatness": 0.7831634804734092,
             "reconstruction_flatness": 0.9456140030954177
           },
@@ -10791,8 +10791,8 @@
               -3.324408164306785,
               -0.3569926119712967
             ],
-            "envelope_correlation": 0.9562973880940789,
-            "coherence_error": 0.18436180361422772,
+            "envelope_correlation": 0.9562973880940788,
+            "coherence_error": 0.18436180361422763,
             "reference_flatness": 0.9500013075883726,
             "reconstruction_flatness": 0.9386900607013167
           },
@@ -10811,8 +10811,8 @@
               -3.169131367442146,
               -1.1455003927225071
             ],
-            "envelope_correlation": 0.9871339892574512,
-            "coherence_error": 0.38947052758017175,
+            "envelope_correlation": 0.9871339892574515,
+            "coherence_error": 0.3894705275801718,
             "reference_flatness": 0.9053223658965046,
             "reconstruction_flatness": 0.8577408991934414
           }
