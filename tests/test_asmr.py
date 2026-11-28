@@ -14,7 +14,7 @@ from monitor import Monitor
 from listener import record_event
 from previews import choose_clips
 from refinement import MultiScaleCritic, refine_update
-from prior_utils import EMA, validate_flow, temporal_features, flow_times
+from prior_utils import EMA, validate_flow, temporal_features, flow_times, validate_history, shuffle_older_prefix
 
 class Tests(unittest.TestCase):
     def test_dit_prior(self):
@@ -132,7 +132,9 @@ class Tests(unittest.TestCase):
             refined=torch.load(ref,map_location="cpu",weights_only=True)
             self.assertTrue(all(torch.equal(v,refined["model"][k]) for k,v in final["model"].items() if k.startswith("encoder.")))
             run("prepare",pcm,lat,"--codec",ref,"--min-seconds",1,"--device","cpu")
-            run("train",lat,p,"--prior-arch","dit","--width",32,"--layers",1,"--seconds",1,"--batch",1,"--steps",1,"--codec",ref,"--preview-steps",2,"--device","cpu")
+            run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",1,"--steps",1,"--codec",ref,"--preview-steps",2,"--device","cpu")
+            self.assertEqual(torch.load(p,map_location="cpu",weights_only=True)["config"]["architecture"],"dit")
+            self.assertEqual(json.loads((lat/"manifest.json").read_text())["codec_architecture"],"hq")
             run("generate",p,root/"generated.wav","--codec",ref,"--steps",2,"--seconds",2,"--device","cpu")
             x,rate=sf.read(root/"generated.wav",always_2d=True)
             self.assertEqual(x.shape,(2*sr,2))
@@ -473,6 +475,33 @@ class Tests(unittest.TestCase):
         self.assertTrue(torch.equal(z[:8],x[0,:8]))
         self.assertTrue(torch.isfinite(z).all())
         self.assertTrue(((flow_times(100,"cpu",distribution="logit-normal")>=0)&(flow_times(100,"cpu",distribution="logit-normal")<=1)).all())
+
+    def test_controlled_history(self):
+        # Synthetic sequence: local-only predictor cannot benefit from shuffling
+        # older history; an order-sensitive predictor demonstrably can respond.
+        x=torch.arange(2*128*2,dtype=torch.float32).reshape(2,128,2)/256
+        prefix=x[:,:64]
+        shuffled=shuffle_older_prefix(prefix,4,4.,seed=7)
+        self.assertTrue(torch.equal(shuffled[:,-8:],prefix[:,-8:]))
+        self.assertTrue(torch.equal(shuffled.sort(dim=1).values,prefix.sort(dim=1).values))
+        self.assertFalse(torch.equal(shuffled,prefix))
+        self.assertTrue(torch.equal(shuffled,shuffle_older_prefix(prefix,4,4.,seed=7)))
+        self.assertIsNone(shuffle_older_prefix(prefix[:,:8],4,4.))
+        class Local(torch.nn.Module):
+            patch=4
+            conditional=True
+            def forward(self,x,t,known):
+                last=int(known[0].sum())-1
+                return x[:,last:last+1].expand_as(x)
+        class Older(Local):
+            def forward(self,x,t,known):
+                return x[:,:1].expand_as(x)
+        local=validate_history(Local(),x,4.,seed=7)
+        older=validate_history(Older(),x,4.,seed=7)
+        self.assertIn("gain/keep2s/5-15s/t1.00",local)
+        self.assertTrue(all(v==0 for k,values in local.items() if k.startswith("gain/") for v in values))
+        self.assertTrue(any(abs(v)>1e-6 for k,values in older.items() if k.startswith("gain/") for v in values))
+        self.assertEqual(local,validate_history(Local(),x,4.,seed=7))
 
     def test_prior_learns_simple_distribution(self):
         torch.manual_seed(123)

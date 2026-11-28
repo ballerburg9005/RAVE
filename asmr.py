@@ -25,7 +25,7 @@ from progress import Progress
 from monitor import Monitor
 from evaluation import audio_metrics, latent_report
 from listener import listen
-from prior_utils import EMA, flow_times, validate_flow, temporal_features
+from prior_utils import EMA, flow_times, validate_flow, temporal_features, validate_history, shuffle_older_prefix
 from flow_transformer import FlowTransformer
 from previews import choose_clips
 from acoustic_diagnostics import diagnose_pair
@@ -1039,6 +1039,12 @@ def prepare(a):
     final=out/"manifest.json"
     settings=dict(kind="latent-v1",sample_rate=SR,hop=HOP,dim=DIM,codec_hash=codec_hash,
                   source_cache=fingerprint,holdout=ck["holdout"],min_seconds=a.min_seconds)
+    # New manifests retain codec architecture; old partial caches remain resumable.
+    if not a.resume or (not stage.exists() and not final.exists()):
+        settings["codec_architecture"]=ck["config"].get("architecture","legacy")
+    else:
+        existing=json.loads((final if final.exists() else stage).read_text())
+        if "codec_architecture" in existing:settings["codec_architecture"]=ck["config"].get("architecture","legacy")
     eligible=[row for row in m["entries"] if row["frames"]//HOP>=frames(a.min_seconds)]
     if not eligible: raise ValueError("No eligible latents")
     rows=[]
@@ -1226,6 +1232,28 @@ def save_checkpoint(path, data):
     tmp.replace(path)
 
 
+def prior_architecture(a,m):
+    if a.prior_arch:return a.prior_arch
+    architecture=m.get("codec_architecture")
+    if a.codec:
+        if file_hash(a.codec)!=m["codec_hash"]:raise ValueError("Codec does not match cached latents")
+        ck=torch.load(a.codec,map_location="cpu",weights_only=True)
+        architecture=ck["config"].get("architecture","legacy")
+    if architecture is None:
+        print("Legacy cache has no codec architecture metadata; defaulting to legacy. Pass --prior-arch dit or the exact --codec for HQ.",flush=True)
+    return "dit" if architecture=="hq" else "legacy"
+
+
+def history_cohort(cache,rows,n,seed,per_source=1):
+    """Equal number of fixed windows per eligible held-out recording."""
+    sources=sorted({row["source"] for row in rows})
+    samples=[]
+    for i,source in enumerate(sources):
+        sampler=Windows(cache,[row for row in rows if row["source"]==source],n,seed+i)
+        samples.append(sampler.batch(per_source))
+    return torch.cat(samples),[source for source in sources for _ in range(per_source)]
+
+
 def train(a):
     check_checkpoint(a)
     start = time.monotonic()
@@ -1239,7 +1267,6 @@ def train(a):
     tr, va = split_entries(rows,n,a.seed,set(m["holdout"]))
     mean,std = stats(a.cache,tr)
     mean,std = mean.to(a.device),std.to(a.device)
-    arch=a.prior_arch or "legacy"
     if a.resume:
         old=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
         arch=a.prior_arch or old["config"].get("architecture","legacy")
@@ -1247,12 +1274,15 @@ def train(a):
         if "conditional" not in old["config"]: config.pop("conditional")
         del old
     else:
+        arch=prior_architecture(a,m)
         config=prior_config(arch,a.width,a.layers,DIM,a.patch,not a.unconditional)
     model=build_prior(config).to(a.device)
     opt = torch.optim.AdamW(model.parameters(),lr=a.lr)
     train_set = Windows(a.cache,tr,n,a.seed+1)
     val_set = Windows(a.cache,va,n,a.seed+2)
     fixed = (val_set.batch(max(4,min(16,a.batch))).to(a.device)-mean)/std
+    history_fixed,_=history_cohort(a.cache,va,n,a.seed+211)
+    history_fixed=(history_fixed.to(a.device)-mean)/std
     step = 0
     ck=None
     if a.resume:
@@ -1316,12 +1346,14 @@ def train(a):
                 g = torch.Generator(device=a.device).manual_seed(a.seed+3)
                 v = flow_loss(ema.model,fixed,g).item()
                 diagnostics=validate_flow(ema.model,fixed,a.seed+11)
+                history=validate_history(ema.model,history_fixed,SR/HOP,a.seed+13)
             mem = torch.cuda.max_memory_allocated(a.device)/2**30 if a.device.startswith("cuda") else 0
             print(f"step={step} loss={loss.item():.5f} val={v:.5f} elapsed={(time.monotonic()-start)/60:.2f}min steps/s={(step-initial_step)/max(time.monotonic()-start,.001):.2f} peakVRAM={mem:.2f}GiB",flush=True)
             checkpoint()
             append_log(a.checkpoint,dict(step=step,loss=loss.item(),val=v,elapsed_seconds=time.monotonic()-start,peak_vram_gib=mem))
             monitor.scalars(step,**{"validation/loss":v,"performance/peak_vram_gib":mem})
             monitor.scalars(step,**{"flow_validation/"+k:v for k,v in diagnostics.items()})
+            monitor.scalars(step,**{"history_validation/"+k:float(np.mean(v)) for k,v in history.items()})
             print(f"EMA validation: noise .90={diagnostics['unconditional/t0.90']:.4f}; Gaussian baseline={diagnostics['gaussian_baseline/t0.90']:.4f}"+(f"; correct-vs-reversed prefix gain={diagnostics['prefix_gain/t0.90']:+.4f}" if "prefix_gain/t0.90" in diagnostics else ""),flush=True)
             if preview is not None:
                 xgen=sample(ema.model,n,a.preview_steps,a.seed+7,a.device)
@@ -1508,9 +1540,19 @@ def evaluate_prior(a):
     rng=Windows(a.cache,va,n,a.seed+1)
     fixed=(rng.batch(a.clips).to(a.device)-mean)/std
     diagnostics=validate_flow(model,fixed,a.seed+2)
+    cohort,sources=history_cohort(a.cache,va,n,a.seed+211,per_source=a.history_per_source)
+    history=validate_history(model,(cohort.to(a.device)-mean)/std,SR/HOP,a.seed+13,
+                             keep_seconds=(2.,5.,10.,15.))
+    per_source={source:{k:float(np.mean([v[i] for i,s in enumerate(sources) if s==source]))
+                        for k,v in history.items()} for source in sorted(set(sources))}
+    history_report=dict(protocol="older-block-shuffle-v1",block_seconds=2.,protected_seconds=[2,5,10,15],
+                        patch_seconds=model.patch*HOP/SR,noise_times=[.9,.99,1.],
+                        per_source=per_source,mean={k:float(np.mean(v)) for k,v in history.items()},
+                        windows_per_source=a.history_per_source)
     prefix=n//model.patch//2*model.patch
     groups={"reference":[],"generated":[],"shuffled":[]}
     if model.conditional and prefix>0: groups["continued"]=[]
+    continuation_pairs=[]
     reports=[]
     for i in range(a.clips):
         ref=fixed[i]
@@ -1521,6 +1563,15 @@ def evaluate_prior(a):
         variants={"reference":ref,"generated":gen,"shuffled":shuffled}
         if "continued" in groups:
             variants["continued"]=sample(model,n,a.steps,a.seed+i,a.device,ref[:prefix],solver=a.solver)
+            disrupted=shuffle_older_prefix(ref[None,:prefix],model.patch,SR/HOP,seed=a.seed+i+10001)
+            if disrupted is not None:
+                alternative=sample(model,n,a.steps,a.seed+i,a.device,disrupted[0],solver=a.solver)
+                # Restore the identical original prefix for listening comparisons.
+                # Only the suffix was generated from the disrupted history.
+                alternative[:prefix]=ref[:prefix]
+                variants["continued_shuffled_history"]=alternative
+                groups.setdefault("continued_shuffled_history",[])
+                continuation_pairs.append(dict(clip=i+1,seed=a.seed+i,suffix_delta_rms=float((alternative[prefix:]-variants["continued"][prefix:]).square().mean().sqrt())))
         clip={}
         for label,x in variants.items():
             if not torch.isfinite(x).all(): raise RuntimeError("Nonfinite evaluation sample "+label)
@@ -1535,7 +1586,7 @@ def evaluate_prior(a):
     suffix={k:temporal_features(torch.stack(v)[:,prefix:] if prefix else torch.stack(v),SR/HOP) for k,v in groups.items()}
     atomic_json(out/"report.json",dict(checkpoint_hash=file_hash(a.checkpoint),codec_hash=ck["codec_hash"],
         ema_weights=using_ema,context_seconds=n*HOP/SR,prefix_seconds=prefix*HOP/SR,seed=a.seed,
-        solver=a.solver,sampling_steps=a.steps,flow_validation=diagnostics,whole_window=summary,
+        solver=a.solver,sampling_steps=a.steps,flow_validation=diagnostics,history_validation=history_report,paired_continuations=continuation_pairs,whole_window=summary,
         unknown_suffix=suffix,clips=reports))
     print(f"Saved {out/'report.json'}; shuffled reference is an ordering ablation, not an audio-quality baseline")
 
@@ -1712,6 +1763,7 @@ def main():
     q = command("evaluate-prior",evaluate_prior)
     q.add_argument("cache"); q.add_argument("checkpoint"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--clips",type=integer,default=4); q.add_argument("--steps",type=integer,default=32)
+    q.add_argument("--history-per-source",type=integer,default=2,help="Fixed history-ablation windows per eligible held-out source")
     q.add_argument("--seed",type=int,default=42); q.add_argument("--solver",choices=["euler","heun"],default="euler")
     q.add_argument("--raw-weights",action="store_true")
     q = command("generate",generate)
