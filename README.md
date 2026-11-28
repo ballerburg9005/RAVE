@@ -110,3 +110,14 @@ python asmr.py degrade pcm12 degraded12-mixed --codecs opus mp3 aac --bitrates 3
 python asmr.py train-codec pcm12 runs/codec12-robust.pt --degraded degraded12-mixed --degrade-prob .35 --minutes 180
 ``
 MP3 uses a seekable file with Xing/LAME delay and padding metadata; AAC uses an M4A container, and only validated trailing frame padding is trimmed. Tests check exact sample count and alignment with broadband stereo noise at all supported rates. This adds real codec artifacts to training pairs, not a guarantee of recovering missing information from already-lossy YouTube recordings. Clean stereo originals (WAV/FLAC from an actual lossless recording workflow) are needed for a meaningful supervised restoration benchmark. Do not overwrite the baseline or reuse a prior trained on different codec weights.
+
+## Experimental adversarial decoder refinement
+
+Only after ordinary reconstruction is recognizable, compare an independent checkpoint:
+
+```sh
+python asmr.py refine-codec pcm12 runs/codec12-refined.pt --codec runs/codec12-b64.pt --minutes 30 --batch 8
+python asmr.py evaluate pcm12 runs/eval-refined --codec runs/codec12-refined.pt --seconds 15 --clips 6
+``
+
+This follows RAVE's two-phase training principle: freeze the encoder, train multi-scale joint-stereo waveform critics with hinge loss and update the decoder using the original reconstruction loss plus adversarial and feature matching objectives. Default 500 discriminator-only warmup steps; FP32 for the experimental phase. The source checkpoint is read-only and the new checkpoint can be resumed using the identical command plus --resume. Encoder equality and actual decoder parameter changes are tested. This is an experimental implementation, not a proven HQ codec; it may worsen fidelity or generate artificial texture. Compare equal-rate original and refined models on held-out clips. For 48 kHz, first ingest at 48000 and train a matching base codec; do not upsample a 12 kHz checkpoint. Latent caches remain bound to exact codec hashes; select a final checkpoint before preparing them. No claim of restoration of pre-existing lossy artifacts.

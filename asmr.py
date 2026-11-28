@@ -24,6 +24,7 @@ from evaluation import audio_metrics, latent_report
 from listener import listen
 from prior_utils import EMA, flow_times, validate_flow, temporal_features
 from previews import choose_clips
+from refinement import MultiScaleCritic, refine_update
 import torch.nn.functional as F
 
 SR, HOP, DIM = 12000, 512, 32  # preview defaults; manifests/checkpoints set runtime geometry
@@ -388,6 +389,7 @@ def train_codec(a):
     step=0
     if a.resume:
         ck=torch.load(a.checkpoint,map_location=a.device,weights_only=True)
+        if ck.get("stage")=="refinement": raise ValueError("Use refine-codec --resume for a refinement checkpoint")
         if (ck["config"],ck["cache"],ck["seed"],ck["crop"],ck["batch"],ck["beta"],ck.get("degradation_hash"),ck.get("degrade_prob",.35))!=(config,fingerprint,a.seed,n,a.batch,a.beta,degradation_hash,a.degrade_prob):
             raise ValueError("Resume requires identical model/cache/crop/batch/seed/beta")
         ae.load_state_dict(ck["model"]);opt.load_state_dict(ck["optimizer"]);step=ck["step"]
@@ -469,6 +471,94 @@ def train_codec(a):
     monitor.close()
     signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
+
+
+def refine_codec(a):
+    check_checkpoint(a)
+    if Path(a.codec).resolve()==Path(a.checkpoint).resolve(): raise ValueError("Refinement requires a new output checkpoint")
+    start=time.monotonic()
+    torch.manual_seed(a.seed)
+    torch.set_float32_matmul_precision("high")
+    source_hash=file_hash(a.codec)
+    ae=load_codec(a.codec,a.device)
+    source=torch.load(a.codec,map_location="cpu",weights_only=True)
+    if file_hash(a.codec)!=source_hash: raise ValueError("Source codec changed; use a stable checkpoint")
+    m,fingerprint=manifest(a.cache,"pcm-v1")
+    if fingerprint!=source["cache"]: raise ValueError("Use the original PCM cache")
+    n=frames(a.seconds)*HOP
+    tr,va=split_entries(m["entries"],n,a.seed,set(source["holdout"]))
+    train_set=Windows(a.cache,tr,n,a.seed+1)
+    val_set=Windows(a.cache,va,n,a.seed+2)
+    fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
+    preview_rows=choose_clips(a.cache,va,frames(a.audio_seconds)*HOP,a.audio_clips,a.seed+17)
+    if not preview_rows: preview_rows=choose_clips(a.cache,va,n,a.audio_clips,a.seed+17)
+    ae.requires_grad_(False)
+    ae.decoder.requires_grad_(True)
+    critic=MultiScaleCritic(a.critic_width).to(a.device)
+    lossfn=AudioLoss(SR).to(a.device)
+    opt_g=torch.optim.AdamW(ae.decoder.parameters(),lr=a.lr,betas=(.8,.99))
+    opt_d=torch.optim.AdamW(critic.parameters(),lr=a.lr,betas=(.8,.99))
+    settings=dict(crop=n,batch=a.batch,seed=a.seed,critic_width=a.critic_width,lr=a.lr,
+                  adv_weight=a.adv_weight,fm_weight=a.fm_weight,warmup=a.warmup)
+    step=0
+    if a.resume:
+        ck=torch.load(a.checkpoint,map_location=a.device,weights_only=True)
+        if ck.get("stage")!="refinement" or ck["parent_hash"]!=source_hash or ck["cache"]!=fingerprint or ck["settings"]!=settings:
+            raise ValueError("Resume requires identical refinement settings, source codec and PCM cache")
+        ae.load_state_dict(ck["model"]);critic.load_state_dict(ck["critic"])
+        opt_g.load_state_dict(ck["optimizer_g"]);opt_d.load_state_dict(ck["optimizer_d"])
+        step=ck["step"];train_set.rng.setstate(ck["rng"])
+        torch.set_rng_state(ck["torch_rng"].cpu())
+        if a.device.startswith("cuda") and ck["cuda_rng"] is not None: torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
+    def checkpoint():
+        save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",stage="refinement",config=source["config"],
+            cache=fingerprint,holdout=source["holdout"],parent_hash=source_hash,settings=settings,
+            step=step,model=ae.state_dict(),critic=critic.state_dict(),optimizer_g=opt_g.state_dict(),
+            optimizer_d=opt_d.state_dict(),rng=train_set.rng.getstate(),torch_rng=torch.get_rng_state(),
+            cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
+    initial=step
+    monitor=Monitor(a.checkpoint,step,not a.no_tensorboard,a.logdir)
+    monitor.text("run/config",json.dumps(vars(a),default=str,indent=2),step)
+    progress=Progress(step,a.steps,start,a.minutes,a.progress_every)
+    out=Path(a.checkpoint).parent/(Path(a.checkpoint).stem+"-samples")
+    last_save=time.monotonic()
+    stop,previous=stop_handler()
+    print(f"Experimental refinement: {SR} Hz, frozen encoder, {a.warmup} discriminator-only warmup steps",flush=True)
+    try:
+        while not stop[0] and step<a.steps and time.monotonic()-start<a.minutes*60:
+            x=train_set.batch(a.batch).transpose(1,2).contiguous().to(a.device)
+            # FP32 by default for this experimental adversarial phase.
+            stats=refine_update(ae,critic,x,opt_g,opt_d,lossfn,a.adv_weight,a.fm_weight,step>=a.warmup)
+            step+=1
+            eta=progress.report(step,a.every,last_save)
+            if step==initial+1 or step%a.log_every==0 or eta is not None:
+                monitor.scalars(step,**{"refinement/"+k:v for k,v in stats.items()})
+            if eta is not None:
+                print(" ".join(f"{k}={v:.4f}" for k,v in stats.items()),flush=True)
+            if step==initial+1 or step%a.every==0 or time.monotonic()-last_save>=300:
+                ae.eval()
+                with torch.no_grad():
+                    y=ae.decode(ae.encode(fixed))
+                    val=lossfn(fixed,y).item()
+                checkpoint()
+                append_log(a.checkpoint,dict(step=step,val=val,**stats))
+                monitor.scalars(step,**{"validation/loss":val})
+                print(f"refinement step={step} val={val:.4f}",flush=True)
+                for k,(audio,meta) in enumerate(preview_rows):
+                    label=f"clip-{k+1:02d}"
+                    rec=decode_blocks(ae,encode_blocks(ae,audio))
+                    folder=out/"diverse"/label
+                    if step==initial+1:
+                        write_audio(folder/"reference.wav",audio.T)
+                        monitor.audio("diverse/"+label+"/reference",audio.T,SR,step)
+                    write_audio(folder/f"step-{step}.wav",rec)
+                    monitor.audio("diverse/"+label+"/reconstruction",rec,SR,step)
+                last_save=time.monotonic()
+        checkpoint()
+    finally:
+        monitor.close()
+        signal.signal(signal.SIGINT,previous)
+    print(f"Saved refinement checkpoint {a.checkpoint} at step {step}; compare with original codec before using",flush=True)
 
 
 def prepare(a):
@@ -1007,6 +1097,16 @@ def main():
     q.add_argument("--logdir",help="Override default run-specific TensorBoard directory")
     q.add_argument("--no-tensorboard",action="store_true")
     q.add_argument("--resume",action="store_true")
+    q = command("refine-codec",refine_codec)
+    q.add_argument("cache"); q.add_argument("checkpoint"); q.add_argument("--codec",required=True)
+    q.add_argument("--seconds",type=positive,default=1.3); q.add_argument("--batch",type=integer,default=8)
+    q.add_argument("--critic-width",type=integer,default=16); q.add_argument("--warmup",type=int,default=500)
+    q.add_argument("--lr",type=positive,default=1e-4); q.add_argument("--adv-weight",type=positive,default=.1); q.add_argument("--fm-weight",type=positive,default=1.)
+    q.add_argument("--minutes",type=positive,default=30); q.add_argument("--steps",type=integer,default=100000)
+    q.add_argument("--every",type=integer,default=500); q.add_argument("--seed",type=int,default=42)
+    q.add_argument("--audio-clips",type=integer,default=6); q.add_argument("--audio-seconds",type=positive,default=10)
+    q.add_argument("--progress-every",type=positive,default=10); q.add_argument("--log-every",type=integer,default=20)
+    q.add_argument("--logdir"); q.add_argument("--no-tensorboard",action="store_true"); q.add_argument("--resume",action="store_true")
     q = command("evaluate",evaluate)
     q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,default=15); q.add_argument("--clips",type=integer,default=6); q.add_argument("--seed",type=int,default=42)
@@ -1058,6 +1158,7 @@ def main():
     q.add_argument("audio"); q.add_argument("time",type=float)
     q.add_argument("--score",type=int,choices=[-1,0,1,2,3],default=1)
     a = p.parse_args()
+    if a.command=="refine-codec" and a.warmup<0: p.error("--warmup must be nonnegative")
     if a.command=="degrade" and "mp3" in a.codecs and any(b<32 or b>320 for b in a.bitrates): p.error("MP3 test bitrates must be 32–320 kbps")
     if a.command=="train-codec" and not 0<=a.degrade_prob<=1: p.error("--degrade-prob must be 0..1")
     if a.command=="train" and not 0<=a.ema_decay<1: p.error("--ema-decay must be in [0,1)")

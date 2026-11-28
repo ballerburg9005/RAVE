@@ -13,6 +13,7 @@ from progress import Progress, duration
 from monitor import Monitor
 from listener import record_event
 from previews import choose_clips
+from refinement import MultiScaleCritic, refine_update
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
@@ -27,6 +28,21 @@ class Tests(unittest.TestCase):
             self.assertEqual(len({m["source"] for _,m in a}),3)
             self.assertEqual([m for _,m in a],[m for _,m in b])
             self.assertTrue(all(np.array_equal(x,y) for (x,_),(y,_) in zip(a,b)))
+    def test_refine_frozen_encoder(self):
+        torch.manual_seed(42)
+        m=Codec(width=4,dim=8,depth=1).eval().requires_grad_(False)
+        m.decoder.requires_grad_(True)
+        d=MultiScaleCritic(width=4)
+        x=torch.randn(2,2,4096)*.03
+        before={k:v.clone() for k,v in m.encoder.state_dict().items()}
+        decoder_before=[p.clone() for p in m.decoder.parameters()]
+        g=torch.optim.AdamW(m.decoder.parameters(),lr=.001)
+        o=torch.optim.AdamW(d.parameters(),lr=.001)
+        stats=refine_update(m,d,x,g,o,AudioLoss(12000),.1,1.)
+        self.assertTrue(np.isfinite(list(stats.values())).all())
+        self.assertTrue(all(torch.equal(v,m.encoder.state_dict()[k]) for k,v in before.items()))
+        self.assertTrue(any(not torch.equal(a,b) for a,b in zip(decoder_before,m.decoder.parameters())))
+
     def test_higher_rate_codec_shapes(self):
         for sr in (24000,48000):
             m=Codec(sr=sr,width=4,dim=8,depth=1)
@@ -196,6 +212,11 @@ class Tests(unittest.TestCase):
             run("degrade",pcm,root/"degraded","--bitrates",48)
             run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",1,"--degraded",root/"degraded","--degrade-prob",1,"--device","cpu")
             run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",2,"--resume","--degraded",root/"degraded","--degrade-prob",1,"--device","cpu")
+            refined=root/"refined.pt"
+            run("refine-codec",pcm,refined,"--codec",c,"--seconds",.35,"--batch",2,"--critic-width",4,"--warmup",0,"--steps",1,"--audio-clips",1,"--audio-seconds",.35,"--device","cpu")
+            run("refine-codec",pcm,refined,"--codec",c,"--seconds",.35,"--batch",2,"--critic-width",4,"--warmup",0,"--steps",2,"--audio-clips",1,"--audio-seconds",.35,"--device","cpu","--resume")
+            original=torch.load(c,map_location="cpu",weights_only=True)["model"]; refined_model=torch.load(refined,map_location="cpu",weights_only=True)["model"]
+            self.assertTrue(all(torch.equal(v,refined_model[k]) for k,v in original.items() if k.startswith("encoder.")))
             run("reconstruct",source/"0.wav",root/"recon.wav","--codec",c,"--seconds",1,"--device","cpu")
             run("prepare",pcm,lat,"--codec",c,"--min-seconds",1,"--device","cpu")
             run("prepare",pcm,lat,"--codec",c,"--min-seconds",1,"--resume","--device","cpu")

@@ -19,5 +19,5 @@ jobs:
       - run: ffmpeg -version || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - run: python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install -r requirements.txt
-      - run: python -m compileall -q asmr.py codec.py pqmf.py artifacts.py progress.py monitor.py evaluation.py listener.py prior_utils.py previews.py tests
+      - run: python -m compileall -q asmr.py codec.py pqmf.py artifacts.py progress.py monitor.py evaluation.py listener.py prior_utils.py previews.py refinement.py tests
       - run: python -u -X faulthandler -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(60, repeat=True); unittest.main(module=None, argv=["unittest", "discover", "-s", "tests", "-v"])'
