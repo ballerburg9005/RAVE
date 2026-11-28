@@ -1,18 +1,9 @@
-*pycache*
-*DS_Store
-lightning_logs/
-*.ckpt
-*.ts
-*libtorch*
+__pycache__/
+*.py[cod]
+.venv/
+cache/
+runs/
 *.wav
-runs
 *.npy
-*.onnx
-__version__*
-PKG-INFO
-.junit-test-report.xml
-rave/.dimred_cache/
-tests/outs/
-
-# mkdocs build output
-site/
+*.pt
+*.jsonl
