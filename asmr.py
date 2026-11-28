@@ -557,7 +557,7 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         # boundaries. Use one longer excerpt rather than the shortest anchor.
         if getattr(a,"audit_previews",True):
             hq=isinstance(ae,HQCodec)
-            clip=(max((v for v in refs if len(v)>round(SR*.25)),key=len) if hq else refs[0]).T
+            clip=(max(refs,key=len) if hq else refs[0]).T
             count=min(clip.shape[-1]//HOP,frames(6. if hq else 1.3)) * HOP
             if count>=HOP*4 and (not hq or count>=2*ae.valid_margin+SR//4):
                 probe=torch.as_tensor(np.array(clip[:,:count],copy=True),device=next(ae.parameters()).device)[None]
@@ -1319,7 +1319,9 @@ def audit_codec(a):
     m,fingerprint=manifest(a.cache,"pcm-v1")
     ck=torch.load(a.codec,map_location="cpu",weights_only=True)
     if ck["cache"]!=fingerprint: raise ValueError("Audit requires original PCM cache")
-    n=frames(a.seconds)*HOP
+    hq=isinstance(ae,HQCodec)
+    n=frames(a.seconds if a.seconds is not None else (6. if hq else 1.3))*HOP
+    if hq and n<2*ae.valid_margin+SR//4:raise ValueError("HQ audit needs a longer clip; use --seconds 6 or more")
     _,va=split_entries(m["entries"],n,a.seed,set(ck["holdout"]))
     clips=choose_clips(a.cache,va,n,a.clips,a.seed+101)
     out=Path(a.output);out.mkdir(parents=True,exist_ok=True)
@@ -1330,7 +1332,7 @@ def audit_codec(a):
         x=torch.from_numpy(audio[None]).to(a.device)
         q=quick_probe(ae,x)
         if a.oracle_steps:
-            q["oracle"]=latent_oracle(ae,x,a.oracle_steps)
+            q["oracle"]=latent_oracle(ae,x,a.oracle_steps,ck.get("spatial_weight",0.) if hq else None)
         evidence[f"clip_{i+1:02d}"]=q
         print(f"Audit clip {i+1}/{len(clips)}: reconstruction {q['original']['relative_error_db']:.2f} dB error; PQMF {q['pqmf_roundtrip_error_db']:.2f} dB; oracle gain {q.get('oracle',{}).get('relative_improvement',0):.3f}",flush=True)
     report=dict(sample_rate=SR,hop=HOP,dim=DIM,step=ck["step"],clips=evidence,synthetic=synthetic_suite(ae))
@@ -1555,7 +1557,7 @@ def main():
     q.add_argument("--seconds",type=positive,default=6); q.add_argument("--per-source",type=integer,default=3); q.add_argument("--seed",type=int,default=42)
     q = command("audit-codec",audit_codec)
     q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
-    q.add_argument("--seconds",type=positive,default=1.3); q.add_argument("--clips",type=integer,default=3)
+    q.add_argument("--seconds",type=positive,help="Default HQ 6 seconds, legacy 1.3"); q.add_argument("--clips",type=integer,default=3)
     q.add_argument("--oracle-steps",type=int,default=60); q.add_argument("--seed",type=int,default=42)
     q = command("evaluate",evaluate)
     q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)

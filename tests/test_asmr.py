@@ -179,6 +179,23 @@ class Tests(unittest.TestCase):
                 self.assertEqual(v.shape,(length,2))
                 self.assertTrue(np.isfinite(v).all())
 
+    def test_hq_audit_valid_center(self):
+        from hq_codec import HQCodec
+        from codec_audit import quick_probe,latent_oracle
+        m=HQCodec(width=4,dim=8,depth=1,noise_coherence="complex",loss_profile="physical").eval()
+        n=2*m.valid_margin+4*m.hop
+        # At least 250 ms valid center.
+        n=max(n,2*m.valid_margin+8*m.hop)
+        x=torch.randn(1,2,n)*.03
+        with torch.no_grad():
+            q=quick_probe(m,x)
+        self.assertEqual(q["valid_center_samples"],n-2*m.valid_margin)
+        self.assertTrue(q["equivariance_noise_disabled"])
+        z=latent_oracle(m.requires_grad_(False),x,steps=1)
+        self.assertEqual(z["objective_family"],"hq")
+        self.assertEqual(z["valid_center_samples"],q["valid_center_samples"])
+        self.assertLessEqual(z["best_objective"],z["initial_objective"])
+
     def test_hq_noise_overlap(self):
         from hq_codec import StereoFilteredNoise
         m=StereoFilteredNoise(4,12000,coherence="complex").eval()

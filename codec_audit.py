@@ -67,58 +67,79 @@ def measure(x,y,sr,hop):
     summary=diagnose_pair(x,y,sr,hop)["summary"]
     return dict(relative_error_db=error_db(x,y),**summary)
 
+def valid_region(ae,n):
+    margin=getattr(ae,"valid_margin",0)
+    if margin and n>=2*margin+ae.sr//4:return slice(margin,n-margin),margin
+    return slice(None),0
+
 @torch.no_grad()
 def quick_probe(ae,x):
-    """Real held-out clip interventions; deterministic, no training RNG use."""
+    """Real held-out interventions with valid-center measurement for HQ.
+    Noise-free comparisons isolate deterministic equivariance rather than
+    penalizing a stochastic realization for changing its excitation seed."""
     sr,hop=ae.sr,ae.hop
     x=x.detach().float()
+    region,margin=valid_region(ae,x.shape[-1])
+    hq=hasattr(ae.decoder,"noise")
+    def array(z):return stereo_np(z)[region]
+    def structural_decode(z):return ae.decode(z,noise=False) if hq else ae.decode(z)
     mu,logvar=ae.distribution(x)
     rec=ae.decode(mu)
-    src=stereo_np(x);base=stereo_np(rec)
+    src=array(x);base=array(rec)
+    deterministic=structural_decode(mu)
+    structural=array(deterministic)
     rng=torch.Generator(device=x.device).manual_seed(917)
     eps=torch.randn(mu.shape,device=x.device,generator=rng)
     sampled=ae.decode(mu+eps*torch.exp(.5*logvar))
     zero=ae.decode(torch.zeros_like(mu))
-    swapped=ae.decode(ae.encode(x.flip(1))).flip(1)
-    quieter=ae.decode(ae.encode(x*.25))*4
-    # Re-encode after fractional-hop shift; ignore both shifted boundaries.
+    swapped=structural_decode(ae.encode(x.flip(1))).flip(1)
+    quieter=structural_decode(ae.encode(x*.25))*4
     k=hop//2
     shifted=torch.zeros_like(x);shifted[...,k:]=x[...,:-k]
-    shifted=ae.decode(ae.encode(shifted))
-    crop=min(hop*8,(x.shape[-1]-k)//4)
-    a=base[crop:len(base)-k-crop]
-    b=stereo_np(shifted)[k+crop:len(base)-crop]
+    shifted=structural_decode(ae.encode(shifted))
+    crop=max(margin,min(hop*8,(x.shape[-1]-k)//4))
+    a=stereo_np(deterministic)[crop:x.shape[-1]-k-crop]
+    b=stereo_np(shifted)[k+crop:x.shape[-1]-crop]
     pq=ae.pqmf.inverse(ae.pqmf(x))
-    q=stereo_np(pq)
-    result=dict(latent=dict(mean_rms=float(mu.square().mean().sqrt()),posterior_std_mean=float(torch.exp(.5*logvar).mean()),
-        posterior_std_per_dim=torch.exp(.5*logvar).mean((0,2)).cpu().tolist(),
-        temporal_std_per_dim=mu.std(dim=-1,unbiased=False).mean(0).cpu().tolist()),
-        original=measure(src,base,sr,hop),posterior_sample=measure(src,stereo_np(sampled),sr,hop),
-        zero_latent_dbfs=float(db(power(stereo_np(zero)))),
+    q=array(pq)
+    latent_margin=margin//hop
+    m=mu[...,latent_margin:mu.shape[-1]-latent_margin] if latent_margin else mu
+    v=logvar[...,latent_margin:logvar.shape[-1]-latent_margin] if latent_margin else logvar
+    result=dict(valid_center_samples=len(src),excluded_edge_samples_per_side=margin,
+        full_valid_context=not hq or bool(margin),equivariance_noise_disabled=hq,
+        latent=dict(mean_rms=float(m.square().mean().sqrt()),posterior_std_mean=float(torch.exp(.5*v).mean()),
+        posterior_std_per_dim=torch.exp(.5*v).mean((0,2)).cpu().tolist(),
+        temporal_std_per_dim=m.std(dim=-1,unbiased=False).mean(0).cpu().tolist()),
+        original=measure(src,base,sr,hop),posterior_sample=measure(src,array(sampled),sr,hop),
+        zero_latent_dbfs=float(db(power(array(zero)))),
         pqmf_roundtrip_error_db=error_db(src,q),
-        swap_equivariance_error_db=error_db(base,stereo_np(swapped)),
-        quarter_gain_equivariance_error_db=error_db(base,stereo_np(quieter)),
-        fractional_hop_equivariance_error_db=error_db(a,b) if len(a) else None,
+        swap_equivariance_error_db=error_db(structural,array(swapped)),
+        quarter_gain_equivariance_error_db=error_db(structural,array(quieter)),
+        fractional_hop_equivariance_error_db=error_db(a,b) if len(a) and len(a)==len(b) else None,
         frequency_fingerprint=fingerprint(src,base,sr,hop))
-    if hasattr(ae.decoder,"noise"):
-        clean=stereo_np(ae.decode(mu,noise=False))
-        difference=base-clean
-        result["noise_branch"]=dict(without_noise=measure(src,clean,sr,hop),
+    if hq:
+        difference=base-structural
+        result["noise_branch"]=dict(without_noise=measure(src,structural,sr,hop),
             noise_component_dbfs=db(np.mean(difference.astype(np.float64)**2,axis=0)).tolist(),
             noise_fraction_of_output_power=(np.mean(difference.astype(np.float64)**2,axis=0)/np.maximum(np.mean(base.astype(np.float64)**2,axis=0),1e-12)).tolist(),
-            noise_off_fingerprint=fingerprint(src,clean,sr,hop))
+            noise_off_fingerprint=fingerprint(src,structural,sr,hop))
     return result
 
-def latent_oracle(ae,x,steps=60):
+def latent_oracle(ae,x,steps=60,spatial_weight=None):
     """Optimize only an individual latent with frozen model parameters.
     Best unregularized reconstruction is an optimistic local bound, not
     a valid prior sample. No model update, no persistent latent modifications."""
     x=x.detach().float()
-    lossfn=AudioLoss(ae.sr).to(x.device)
+    from hq_codec import HQCodec,HQAudioLoss
+    hq=isinstance(ae,HQCodec)
+    lossfn=(HQAudioLoss(ae) if hq else AudioLoss(ae.sr)).to(x.device)
+    weight=(0. if hq else .25) if spatial_weight is None else spatial_weight
     spatial=SpatialLoss(ae.sr).to(x.device)
     def objective(y):
-        sp,_=spatial(x,y)
-        return lossfn(x,y)+.25*sp
+        if not weight:return lossfn(x,y)
+        xx,yy=(lossfn.crop(x),lossfn.crop(y)) if hq else (x,y)
+        sp,_=spatial(xx,yy)
+        return lossfn(x,y)+weight*sp
     with torch.no_grad():
         mu=ae.encode(x);initial=ae.decode(mu)
         first=float(objective(initial))
@@ -139,8 +160,9 @@ def latent_oracle(ae,x,steps=60):
         if (i+1)%10==0 or i+1==steps:history.append(best)
     with torch.no_grad():
         final=ae.decode(best_z)
-    src=stereo_np(x);a=stereo_np(initial);b=stereo_np(final)
-    return dict(initial_objective=first,best_objective=best,relative_improvement=(first-best)/max(first,1e-12),
+    region,margin=valid_region(ae,x.shape[-1])
+    src=stereo_np(x)[region];a=stereo_np(initial)[region];b=stereo_np(final)[region]
+    return dict(objective_family="hq" if hq else "legacy",spatial_weight=weight,valid_center_samples=len(src),excluded_edge_samples_per_side=margin,initial_objective=first,best_objective=best,relative_improvement=(first-best)/max(first,1e-12),
         best_objective_history=history,latent_delta_rms=float((best_z-mu).square().mean().sqrt()),
         initial=measure(src,a,ae.sr,ae.hop),optimized=measure(src,b,ae.sr,ae.hop),
         initial_fingerprint=fingerprint(src,a,ae.sr,ae.hop),optimized_fingerprint=fingerprint(src,b,ae.sr,ae.hop))
@@ -150,11 +172,12 @@ def synthetic_suite(ae):
     """Known band-limited noise, amplitude and stereo relations. OOD stress
     probes, not performance estimates for the real ASMR distribution."""
     sr,hop=ae.sr,ae.hop
-    n=math.ceil(2*sr/hop)*hop
+    margin=getattr(ae,"valid_margin",0)
+    n=math.ceil((2*sr+2*margin)/hop)*hop
     rng=np.random.default_rng(7182);t=np.arange(n)/sr
     noise=rng.normal(size=n);out={}
     device=next(ae.parameters()).device
-    for lo,hi in ((100,500),(1000,2000),(3000,5000)):
+    for lo,hi in ((100,500),(1000,2000),(3000,5000),(6000,10000),(12000,18000),(18000,22000)):
         if hi>=sr/2:continue
         v=signal.sosfilt(signal.butter(4,[lo,hi],fs=sr,btype="bandpass",output="sos"),noise)
         v=v/max(np.sqrt(np.mean(v*v)),1e-12)*.025
@@ -164,6 +187,7 @@ def synthetic_suite(ae):
         stereo=np.stack([v,np.r_[np.zeros(delay),v[:-delay]]*.5],axis=0).astype(np.float32)
         x=torch.from_numpy(stereo[None]).to(device)
         y=ae.decode(ae.encode(x))
-        a=stereo.T;b=stereo_np(y)
+        region,_=valid_region(ae,n)
+        a=stereo.T[region];b=stereo_np(y)[region]
         out[f"noise_{lo}_{hi}Hz"]=dict(metrics=measure(a,b,sr,hop),fingerprint=fingerprint(a,b,sr,hop))
     return out
