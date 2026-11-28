@@ -124,11 +124,11 @@ class HQDecoder(nn.Module):
             with torch.no_grad():
                 self.wave.parametrizations.weight.original0.mul_(.1)
                 self.wave.bias.zero_()
-    def forward(self,z,offset=0,noise=True):
+    def forward(self,z,offset=0,noise=True,noise_scale=1.):
         h=self.net(z)
         wave,amp=self.wave(h).float().chunk(2,1)
         clean=wave*amp.sigmoid()
-        return torch.tanh(clean+(self.noise(h,offset) if noise else 0.))
+        return torch.tanh(clean+(self.noise(h,offset)*noise_scale if noise and noise_scale>0. else 0.))
 
 class HQCodec(nn.Module):
     def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy",signal_path="legacy"):
@@ -136,6 +136,7 @@ class HQCodec(nn.Module):
         if loss_profile not in ("legacy","physical"):raise ValueError("Unknown loss profile")
         if signal_path not in ("legacy","scaled"):raise ValueError("Unknown signal path")
         self.signal_path=signal_path
+        self.stochastic_scale=1.
         self.loss_profile=loss_profile
         if sr not in RATIOS or depth not in (1,2,3) or upsample not in ("resize","transpose"):
             raise ValueError("Unsupported HQ configuration")
@@ -177,10 +178,10 @@ class HQCodec(nn.Module):
         return mean,logvar.clamp(-10,4)
     def encode(self,x):return self.distribution(x)[0]
     def decode(self,z,offset=0,noise=True):
-        return self.pqmf.inverse(self.decoder(z,offset*self.hop//16,noise))
+        return self.pqmf.inverse(self.decoder(z,offset*self.hop//16,noise,self.stochastic_scale))
     def forward(self,x,structure_only=False):
         mean,logvar=self.distribution(x)
-        z=mean+torch.randn_like(mean)*torch.exp(.5*logvar) if self.training and not structure_only else mean
+        z=mean+torch.randn_like(mean)*torch.exp(.5*logvar)*self.stochastic_scale if self.training and not structure_only else mean
         kl=.5*(mean.square()+logvar.exp()-logvar-1).mean()
         return self.decode(z,noise=not structure_only),kl
 

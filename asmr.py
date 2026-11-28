@@ -82,7 +82,9 @@ def load_codec(path,device):
         raise ValueError("Expected a trained ASMR codec checkpoint")
     ae=build_codec(ck["config"]).to(device)
     ae.load_state_dict(ck["model"])
-    if isinstance(ae,HQCodec):ae.structure_only=ck.get("structure_only",False)
+    if isinstance(ae,HQCodec):
+        ae.structure_only=ck.get("structure_only",False)
+        ae.stochastic_scale=float(ck.get("stochastic_scale",1.))
     geometry(ae.sr,ae.hop,ae.dim)
     return ae.eval()
 
@@ -655,6 +657,11 @@ def hq_validation_cohort(ae,lossfn,spatialfn,clips,weight):
     return dict(clips=result,mean={k:float(np.mean([v[k] for v in result])) for k in result[0]})
 
 
+def stochastic_ramp(step,warmup):
+    """Completed update count; no dependence on wall time or bootstrap age."""
+    return min(1.,max(0.,step/warmup)) if warmup else 1.
+
+
 def train_codec(a):
     check_checkpoint(a)
     start=time.monotonic()
@@ -705,6 +712,9 @@ def train_codec(a):
     old_schedule=None
     parent_hash=None
     init_step=0
+    bootstrap_parent=False
+    stochastic_warmup=0
+    beta_origin=0
     if a.init_from:
         if Path(a.init_from).resolve()==Path(a.checkpoint).resolve(): raise ValueError("Use a new output checkpoint for --init-from")
         parent_hash=file_hash(a.init_from)
@@ -714,6 +724,7 @@ def train_codec(a):
             raise ValueError("--init-from requires matching codec geometry, PCM cache and held-out split")
         ae.load_state_dict(ck["model"])
         init_step=ck.get("init_step",0)+ck["step"]
+        bootstrap_parent=bool(ck.get("structure_only",False)) and not a.structure_only
         print(f"Forked weights from {a.init_from} at step {init_step}; new optimizer and run",flush=True)
         del ck
     if a.resume:
@@ -726,11 +737,21 @@ def train_codec(a):
         parent_hash=ck.get("parent_hash");init_step=ck.get("init_step",0)
         ae.load_state_dict(ck["model"]);opt.load_state_dict(ck["optimizer"]);step=ck["step"]
         old_schedule=ck.get("lr_schedule")
+        stochastic_warmup=int(ck.get("stochastic_warmup",0))
+        beta_origin=int(ck.get("beta_origin",init_step))
+        if a.stochastic_warmup_steps is not None and a.stochastic_warmup_steps!=stochastic_warmup:
+            raise ValueError("Resume requires saved stochastic warmup; use a new fork to change it")
         train_set.rng.setstate(ck["rng"])
         torch.set_rng_state(ck["torch_rng"].cpu())
         if a.device.startswith("cuda") and ck["cuda_rng"] is not None:
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
         del ck,resume_ck
+    if not a.resume:
+        stochastic_warmup=a.stochastic_warmup_steps if a.stochastic_warmup_steps is not None else (10000 if bootstrap_parent else 0)
+        beta_origin=0 if bootstrap_parent else init_step
+    if stochastic_warmup and (not hq or a.structure_only):raise ValueError("Stochastic warmup requires non-bootstrap HQ training")
+    if hq:ae.stochastic_scale=stochastic_ramp(step,stochastic_warmup)
+    if bootstrap_parent or stochastic_warmup:print(f"Stochastic transition: {stochastic_warmup} ramp updates; KL warmup uses stage-local count",flush=True)
     schedule=codec_schedule(a,ae,step,opt.param_groups[0]["lr"],old_schedule)
     for group in opt.param_groups:group["lr"]=scheduled_lr(schedule,step)
     print(f"LR schedule: {schedule}",flush=True)
@@ -738,7 +759,7 @@ def train_codec(a):
     print(f"Effective learning rate: {opt.param_groups[0]['lr']:.6g}",flush=True)
     def checkpoint():
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",config=config,cache=fingerprint,seed=a.seed,
-            crop=n,batch=a.batch,beta=a.beta,structure_only=a.structure_only,lr_schedule=schedule,spatial_weight=a.spatial_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
+            crop=n,batch=a.batch,beta=a.beta,structure_only=a.structure_only,stochastic_warmup=stochastic_warmup,stochastic_scale=stochastic_ramp(step,stochastic_warmup),beta_origin=beta_origin,lr_schedule=schedule,spatial_weight=a.spatial_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     print(f"Codec: {config}; hop={HOP}; crop={n/SR:.3f}s; parameters={sum(p.numel() for p in ae.parameters()):,}; files={len({r['source'] for r in tr})}/{len({r['source'] for r in va})}",flush=True)
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
@@ -759,12 +780,13 @@ def train_codec(a):
         if isinstance(ae,HQCodec): x,inp=augment_stereo(x,inp)
         for group in opt.param_groups:group["lr"]=scheduled_lr(schedule,step)
         opt.zero_grad(set_to_none=True)
+        if hq:ae.stochastic_scale=stochastic_ramp(step+1,stochastic_warmup)
         with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
             y,kl=ae(inp,structure_only=a.structure_only) if hq else ae(inp)
         recon=lossfn(x,y)
         spatial_x,spatial_y=(lossfn.crop(x),lossfn.crop(y)) if isinstance(ae,HQCodec) else (x,y)
         spatial,spatial_terms=spatialfn(spatial_x,spatial_y) if a.spatial_weight else (recon.new_zeros(()),{})
-        loss=recon+a.spatial_weight*spatial+(0. if a.structure_only else a.beta*min(1,(step+init_step+1)/warmup))*kl
+        loss=recon+a.spatial_weight*spatial+(0. if a.structure_only else a.beta*min(1,(step+beta_origin+1)/warmup))*kl
         if not torch.isfinite(loss): raise RuntimeError("Nonfinite loss")
         loss.backward()
         grad=nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
@@ -773,12 +795,12 @@ def train_codec(a):
         if step==initial_step+1 or step%a.log_every==0 or eta is not None:
             monitor.scalars(step,**{"train/loss":loss.item(),"train/recon":recon.item(),"train/kl":kl.item(),"train/lr":opt.param_groups[0]["lr"]})
             if a.spatial_weight: monitor.scalars(step,**{"spatial/train_"+k:v.item() for k,v in spatial_terms.items()})
-            monitor.scalars(step,**{"train/gradient_norm":grad.item(),"train/beta_effective":0. if a.structure_only else a.beta*min(1,(step+init_step)/warmup)})
+            monitor.scalars(step,**{"train/gradient_norm":grad.item(),"train/beta_effective":0. if a.structure_only else a.beta*min(1,(step+beta_origin)/warmup)})
             if hq:
                 # Relative signal and gradient scales reveal early encoder collapse.
                 def gradnorm(params):
                     return float(torch.stack([p.grad.detach().float().norm().square() for p in params if p.grad is not None]).sum().sqrt())
-                monitor.scalars(step,**{"train/encoder_grad_norm":gradnorm(ae.encoder.parameters()),"train/decoder_grad_norm":gradnorm(ae.decoder.parameters()),"train/structure_only":float(a.structure_only)})
+                monitor.scalars(step,**{"train/encoder_grad_norm":gradnorm(ae.encoder.parameters()),"train/decoder_grad_norm":gradnorm(ae.decoder.parameters()),"train/structure_only":float(a.structure_only),"train/stochastic_scale":ae.stochastic_scale})
             if isinstance(ae,HQCodec): monitor.scalars(step,**{"train/hq_"+k:v.item() for k,v in lossfn.last.items()})
         if eta is not None:
             print(f"recon={recon.item():.4f} kl={kl.item():.4f} total={loss.item():.4f}",flush=True)
@@ -806,7 +828,7 @@ def train_codec(a):
                 atomic_json(out/"cohort-latest.json",dict(step=step,sample_rate=SR,**cohort_report))
                 monitor.scalars(step,**{"validation/cohort_"+k:v for k,v in avg.items()})
                 print(f"Held-out cohort ({len(cohort)} clips): objective={avg['objective']:.5f}",flush=True)
-                if avg["objective"]<best_score:
+                if stochastic_ramp(step,stochastic_warmup)>=1. and avg["objective"]<best_score:
                     best_score=avg["objective"]
                     retain_checkpoint(a.checkpoint,best_path)
                     atomic_json(best_info,dict(step=step,objective=best_score,cache=fingerprint,config=config,crop=n,seed=a.seed,spatial_weight=a.spatial_weight))
@@ -927,7 +949,7 @@ def refine_codec(a):
     source=torch.load(a.codec,map_location="cpu",weights_only=True)
     if file_hash(a.codec)!=source_hash: raise ValueError("Source codec changed; use a stable checkpoint")
     m,fingerprint=manifest(a.cache,"pcm-v1")
-    if source.get("structure_only"):raise ValueError("Finish stochastic/regularized codec training before adversarial refinement")
+    if source.get("structure_only") or source.get("stochastic_scale",1.)<1.:raise ValueError("Finish stochastic/regularized codec training before adversarial refinement")
     if fingerprint!=source["cache"]: raise ValueError("Use the original PCM cache")
     hq=isinstance(ae,HQCodec)
     n=frames(a.seconds if a.seconds is not None else (4. if hq else 1.3))*HOP
@@ -1009,7 +1031,7 @@ def prepare(a):
     m,fingerprint=manifest(a.input,"pcm-v1")
     ck=torch.load(a.codec,map_location="cpu",weights_only=True)
     if file_hash(a.codec)!=codec_hash: raise ValueError("Codec changed while loading; finish training or copy a stable checkpoint")
-    if ck.get("structure_only"):raise ValueError("Train the stochastic/regularized stage before preparing generative latents")
+    if ck.get("structure_only") or ck.get("stochastic_scale",1.)<1.:raise ValueError("Train the stochastic/regularized stage before preparing generative latents")
     if ck["cache"]!=fingerprint: raise ValueError("Codec must be trained on this PCM cache to preserve held-out split")
     if m["sample_rate"]!=SR: raise ValueError("PCM rate does not match codec")
     out=Path(a.cache)
@@ -1613,6 +1635,7 @@ def main():
     q.add_argument("--lr-floor-ratio",type=positive,help="Cosine minimum as fraction of base LR; default .1")
     q.add_argument("--keep-every",type=integer,help="Optionally retain immutable checkpoints at these absolute update milestones")
     q.add_argument("--beta",type=positive)
+    q.add_argument("--stochastic-warmup-steps",type=int,help="Ramp posterior and decoder noise to full strength; default 10000 on bootstrap fork, otherwise 0; persisted on resume")
     q.add_argument("--degraded",help="Optional paired lossy-codec degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--spatial-weight",type=float,default=0.,help="Optional extra local binaural loss; use --init-from for an A/B fork")
@@ -1708,7 +1731,7 @@ def main():
     if a.command=="audit-codec" and a.oracle_steps<0: p.error("--oracle-steps must be nonnegative")
     if a.command=="refine-codec" and a.warmup<0: p.error("--warmup must be nonnegative")
     if a.command=="degrade" and "mp3" in a.codecs and any(b<32 or b>320 for b in a.bitrates): p.error("MP3 test bitrates must be 32–320 kbps")
-    if a.command=="train-codec" and (any(v is not None and v<0 for v in (a.lr_warmup_steps,a.lr_decay_steps)) or (a.lr_floor_ratio is not None and a.lr_floor_ratio>1)): p.error("Invalid learning-rate schedule")
+    if a.command=="train-codec" and (any(v is not None and v<0 for v in (a.lr_warmup_steps,a.lr_decay_steps,a.stochastic_warmup_steps)) or (a.lr_floor_ratio is not None and a.lr_floor_ratio>1)): p.error("Invalid learning-rate schedule")
     if a.command=="train-codec" and (not math.isfinite(a.spatial_weight) or a.spatial_weight<0): p.error("--spatial-weight must be finite and nonnegative")
     if a.command=="train-codec" and a.resume and a.init_from: p.error("Choose --resume or --init-from, not both")
     if a.command=="train-codec" and not 0<=a.degrade_prob<=1: p.error("--degrade-prob must be 0..1")
