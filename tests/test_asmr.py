@@ -7,6 +7,7 @@ import torch
 import soundfile as sf
 from asmr import main, Prior, flow_loss, sample
 from codec import Codec, AudioLoss
+from artifacts import profile, opus_roundtrip
 from unittest.mock import patch
 
 class Tests(unittest.TestCase):
@@ -25,6 +26,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(q.shape,x.shape)
         err=(q[...,512:-512]-x[...,512:-512]).square().mean()/x[...,512:-512].square().mean()
         self.assertLess(err.item(),.03)
+    def test_artifact_tools(self):
+        sr=12000
+        n=np.arange(sr*2)/sr
+        x=np.stack([.1*np.sin(2*np.pi*1000*n),.05*np.sin(2*np.pi*1000*n+.4)]).astype(np.float32)
+        q=profile(x,sr)
+        self.assertTrue(900<q["rolloff99_hz"]<1100)
+        self.assertAlmostEqual(q["level_difference_db"],6.02,places=1)
+        y=opus_roundtrip(x,sr,48)
+        self.assertEqual(y.shape,x.shape)
+        self.assertTrue(np.isfinite(y).all())
+        from scipy.signal import correlate
+        x=np.random.default_rng(7).normal(0,.1,(2,sr*2)).astype(np.float32)
+        y=opus_roundtrip(x,sr,96)
+        c=correlate(y[0],x[0],mode="full")
+        self.assertLessEqual(abs(np.argmax(c)-(x.shape[-1]-1)),1)
     def test_prior(self):
         m=Prior(32,1,8,4)
         x=torch.randn(2,16,8)
@@ -43,8 +59,11 @@ class Tests(unittest.TestCase):
                 sf.write(source/f"{i}.wav",rng.normal(0,.03,(24000,2)),12000,subtype="FLOAT")
             pcm=root/"pcm";lat=root/"lat";c=root/"codec.pt";p=root/"prior.pt"
             run("ingest",source,pcm)
-            run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",1,"--device","cpu")
-            run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",2,"--resume","--device","cpu")
+            run("analyze",pcm,root/"profile.json")
+            self.assertTrue((root/"profile.json").exists())
+            run("degrade",pcm,root/"degraded","--bitrates",48)
+            run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",1,"--degraded",root/"degraded","--degrade-prob",1,"--device","cpu")
+            run("train-codec",pcm,c,"--width",4,"--dim",8,"--depth",1,"--seconds",.35,"--batch",2,"--steps",2,"--resume","--degraded",root/"degraded","--degrade-prob",1,"--device","cpu")
             run("reconstruct",source/"0.wav",root/"recon.wav","--codec",c,"--seconds",1,"--device","cpu")
             run("prepare",pcm,lat,"--codec",c,"--min-seconds",1,"--device","cpu")
             run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",2,"--steps",1,"--device","cpu")

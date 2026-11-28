@@ -40,3 +40,13 @@ Use real stereo files you have permission to process. Preview uses 12 kHz stereo
 - Time budgets are targets, not measured GPU performance. CPU smoke tests use tiny synthetic stereo data; they cannot establish reconstruction or ASMR quality.
 
 See [RESEARCH.md](RESEARCH.md). Original RAVE CC BY-NC 4.0 LICENSE retained. PQMF is extracted RAVE code; codec blocks are adapted offline versions of v2 architecture, not identical to original trained models.
+
+## Compression artifact experiment (optional)
+
+```sh
+python asmr.py analyze pcm12 profile12.json
+python asmr.py degrade pcm12 degraded12 --bitrates 24 32 48 64 96
+python asmr.py train-codec pcm12 runs/codec12-robust.pt --degraded degraded12 --degrade-prob .35 --minutes 180
+```
+
+Profiles include source codec metadata, relative band energy, 95/99% spectral rolloff, stereo correlation, level difference, peak and clipping fraction. Rolloff is not a validated codec-cutoff detector. Inspect 48 kHz ingest for upper-band details. Optional augmentation caches aligned stereo Opus round trips, then uses degraded input and original PCM target for 35% of crops. It teaches robustness to additional compression, not proven removal of existing YouTube artifacts. Use the cleanest sources available. Compare against unchanged baseline; no blind denoising. AAC/MP3-specific restoration, clean targets and source-bandwidth-aware losses remain outstanding. Extra disk cache; no codec subprocesses in training loop.

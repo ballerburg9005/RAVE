@@ -13,6 +13,7 @@ import soundfile as sf
 import torch
 from torch import nn
 from codec import Codec, AudioLoss
+from artifacts import profile, opus_roundtrip
 import torch.nn.functional as F
 
 SR, HOP, DIM = 12000, 512, 32  # preview defaults; manifests/checkpoints set runtime geometry
@@ -156,7 +157,7 @@ def ingest(a):
                 if not torch.isfinite(x).all(): raise ValueError("Nonfinite audio")
                 name=f"{key}-{i:05d}.npy"
                 np.save(out/name,x.numpy())
-                staged.append(dict(file=name,source=source,offset_samples=i*size,frames=x.shape[-1],audio=meta))
+                staged.append(dict(file=name,source=source,offset_samples=i*size,frames=x.shape[-1],audio=meta,profile=profile(x.numpy(),SR)))
         except (ValueError,subprocess.CalledProcessError,RuntimeError) as e:
             for row in staged: (out/row["file"]).unlink()
             print(f"Skipped {source}: {e}",flush=True)
@@ -175,6 +176,36 @@ def manifest(cache,kind):
     return m,hashlib.sha256(raw).hexdigest()
 
 
+def analyze(a):
+    m,_=manifest(a.cache,"pcm-v1")
+    report=[]
+    for row in m["entries"]:
+        q=row.get("profile")
+        if q is None:
+            q=profile(np.load(Path(a.cache)/row["file"],mmap_mode="r"),m["sample_rate"])
+        report.append(dict(source=row["source"],offset_samples=row["offset_samples"],audio=row["audio"],**q))
+    atomic_json(Path(a.output),dict(sample_rate=m["sample_rate"],chunks=report))
+    print(f"Saved {len(report)} chunk profiles; rolloff is not a proven codec cutoff")
+
+
+def degrade(a):
+    m,fingerprint=manifest(a.cache,"pcm-v1")
+    out=Path(a.output)
+    if out.exists() and any(out.iterdir()): raise ValueError("Use empty degradation cache")
+    out.mkdir(parents=True,exist_ok=True)
+    rng=random.Random(a.seed)
+    rows=[]
+    for row in m["entries"]:
+        x=np.load(Path(a.cache)/row["file"],mmap_mode="r")
+        kbps=rng.choice(a.bitrates)
+        y=opus_roundtrip(x,m["sample_rate"],kbps)
+        np.save(out/row["file"],y)
+        rows.append(dict(file=row["file"],kbps=kbps,frames=row["frames"]))
+        print(f"{row['file']}: Opus {kbps} kbps",flush=True)
+    atomic_json(out/"manifest.json",dict(kind="degradation-v1",source_cache=fingerprint,entries=rows,
+        sample_rate=m["sample_rate"],codec="libopus",seed=a.seed))
+
+
 def train_codec(a):
     start=time.monotonic()
     torch.manual_seed(a.seed)
@@ -186,6 +217,10 @@ def train_codec(a):
     n=frames(a.seconds)*HOP
     tr,va=split_entries(m["entries"],n,a.seed)
     holdout=sorted({r["source"] for r in va})
+    degradation_hash=None
+    if a.degraded:
+        dm,degradation_hash=manifest(a.degraded,"degradation-v1")
+        if dm["source_cache"]!=fingerprint: raise ValueError("Degraded cache does not match PCM cache")
     train_set=Windows(a.cache,tr,n,a.seed+1)
     val_set=Windows(a.cache,va,n,a.seed+2)
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
@@ -194,7 +229,7 @@ def train_codec(a):
     step=0
     if a.resume:
         ck=torch.load(a.checkpoint,map_location=a.device,weights_only=True)
-        if (ck["config"],ck["cache"],ck["seed"],ck["crop"],ck["batch"],ck["beta"])!=(config,fingerprint,a.seed,n,a.batch,a.beta):
+        if (ck["config"],ck["cache"],ck["seed"],ck["crop"],ck["batch"],ck["beta"],ck.get("degradation_hash"),ck.get("degrade_prob",.35))!=(config,fingerprint,a.seed,n,a.batch,a.beta,degradation_hash,a.degrade_prob):
             raise ValueError("Resume requires identical model/cache/crop/batch/seed/beta")
         ae.load_state_dict(ck["model"]);opt.load_state_dict(ck["optimizer"]);step=ck["step"]
         train_set.rng.setstate(ck["rng"])
@@ -203,7 +238,7 @@ def train_codec(a):
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
     def checkpoint():
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",config=config,cache=fingerprint,seed=a.seed,
-            crop=n,batch=a.batch,beta=a.beta,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
+            crop=n,batch=a.batch,beta=a.beta,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     print(f"Codec: {config}; hop={HOP}; crop={n/SR:.3f}s; parameters={sum(p.numel() for p in ae.parameters()):,}; files={len({r['source'] for r in tr})}/{len({r['source'] for r in va})}",flush=True)
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
@@ -213,10 +248,12 @@ def train_codec(a):
     initial_step=step
     while step<a.steps and time.monotonic()-start<a.minutes*60:
         ae.train()
-        x=train_set.batch(a.batch).transpose(1,2).contiguous().to(a.device)
+        x,inp=train_set.paired_batch(a.batch,a.degraded,a.degrade_prob)
+        x=x.transpose(1,2).contiguous().to(a.device)
+        inp=inp.transpose(1,2).contiguous().to(a.device)
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
-            y,kl=ae(x)
+            y,kl=ae(inp)
         recon=lossfn(x,y)
         loss=recon+a.beta*min(1,(step+1)/1000)*kl
         if not torch.isfinite(loss): raise RuntimeError("Nonfinite loss")
@@ -309,12 +346,21 @@ class Windows:
         self.weights = [r["frames"] - n + 1 for r in rows]
 
     def batch(self, b):
-        xs = []
+        return self.paired_batch(b,None,0)[0]
+
+    def paired_batch(self,b,degraded,prob):
+        xs,ys = [],[]
         for row in self.rng.choices(self.rows, weights=self.weights, k=b):
             x = np.load(self.cache/row["file"], mmap_mode="r")
             start = self.rng.randrange(x.shape[1]-self.n+1)
-            xs.append(np.array(x[:, start:start+self.n].T, dtype=np.float32))
-        return torch.from_numpy(np.stack(xs))
+            target=np.array(x[:,start:start+self.n].T,dtype=np.float32)
+            xs.append(target)
+            if degraded and self.rng.random()<prob:
+                corrupt=np.load(Path(degraded)/row["file"],mmap_mode="r")
+                if corrupt.shape!=x.shape: raise ValueError("Misaligned degradation cache")
+                ys.append(np.array(corrupt[:,start:start+self.n].T,dtype=np.float32))
+            else: ys.append(target)
+        return torch.from_numpy(np.stack(xs)),torch.from_numpy(np.stack(ys))
 
 
 def embedding(t, width):
@@ -508,6 +554,12 @@ def main():
     q.add_argument("--limit",type=integer)
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--allow-mono",action="store_true")
+    q = command("analyze",analyze,False)
+    q.add_argument("cache"); q.add_argument("output")
+    q = command("degrade",degrade,False)
+    q.add_argument("cache"); q.add_argument("output")
+    q.add_argument("--bitrates",type=integer,nargs="+",default=[24,32,48,64,96])
+    q.add_argument("--seed",type=int,default=42)
     q = command("train-codec",train_codec)
     q.add_argument("cache"); q.add_argument("checkpoint")
     q.add_argument("--seconds",type=positive,default=1.3)
@@ -520,6 +572,8 @@ def main():
     q.add_argument("--every",type=integer,default=500)
     q.add_argument("--lr",type=positive,default=3e-4)
     q.add_argument("--beta",type=positive,default=1e-4)
+    q.add_argument("--degraded",help="Optional paired Opus degradation cache")
+    q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--resume",action="store_true")
     q = command("prepare",prepare)
@@ -548,6 +602,7 @@ def main():
     q.add_argument("audio"); q.add_argument("time",type=float)
     q.add_argument("--score",type=int,choices=[-1,0,1,2,3],default=1)
     a = p.parse_args()
+    if a.command=="train-codec" and not 0<=a.degrade_prob<=1: p.error("--degrade-prob must be 0..1")
     if a.command == "train" and a.width % 32:
         p.error("--width must be a multiple of 32")
     a.fn(a)
