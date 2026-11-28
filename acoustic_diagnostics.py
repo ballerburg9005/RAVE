@@ -94,3 +94,101 @@ def diagnose_pair(x,y,sr,hop):
         reference_rms_dbfs=db((x*x).mean(0)).tolist(),reconstruction_rms_dbfs=db((y*y).mean(0)).tolist()),
         lag=lag_metric(x,y,sr),bands=bands,trajectory_columns=["seconds","reference_L_dbfs","reference_R_dbfs","reconstruction_L_dbfs","reconstruction_R_dbfs"],
         trajectory_100ms=trajectory)
+
+
+def event_evidence(x,y,sr):
+    """Local error evidence and counterfactual corrections on aligned pairs.
+    Correction parameters fitted on alternating 0.5s blocks and scored on
+    disjoint blocks. This is diagnostic, never modifies published WAVs."""
+    x=np.asarray(x,np.float64);y=np.asarray(y,np.float64)
+    n=len(x);block=max(1,round(.5*sr))
+    train=(np.arange(n)//block)%2==0
+    test=~train
+    if test.sum()<block//2: return {}
+    def err(a,b,mask):return float(np.mean((a[mask]-b[mask])**2))
+    refp=float(np.mean(x[test]**2))
+    original=err(x,y,test)
+    # Common fixed delay search, fitted only on train indices away from
+    # block edges, evaluated on held-out blocks with the same valid mask.
+    lim=round(.005*sr)
+    idx=np.arange(lim,n-lim)
+    fit=idx[train[idx] & ((idx%block)>=lim) & ((idx%block)<block-lim)]
+    held=idx[test[idx] & ((idx%block)>=lim) & ((idx%block)<block-lim)]
+    if not len(fit) or not len(held): return {}
+    fit=fit[::max(1,len(fit)//16000)]
+    lag_candidates=[]
+    for lag in range(-lim,lim+1):
+        a=x[fit];b=y[fit+lag]
+        g=float(np.sum(a*b)/max(np.sum(b*b),EPS))
+        g=float(np.clip(g,0.,4.))
+        loss=float(np.mean((a-g*b)**2))
+        lag_candidates.append((loss,abs(lag),lag,g))
+    _,_,lag,g=min(lag_candidates)
+    baseline=float(np.mean((x[held]-y[held])**2))
+    ga=np.sum(x[fit]*y[fit],axis=0)/np.maximum(np.sum(y[fit]**2,axis=0),EPS)
+    ga=np.clip(ga,0.,4.)
+    gainerr=float(np.mean((x[held]-y[held]*ga)**2))
+    delayerr=float(np.mean((x[held]-y[held+lag]*g)**2))
+    # Ideal stationary EQ estimate via overlapping STFT; fit each band/channel
+    # using reference and output power on alternating time blocks, not phase.
+    fft=512*sr//12000;step=fft//4
+    f,tt,z=signal.stft(x.T,fs=sr,nperseg=fft,noverlap=fft-step)
+    _,_,w=signal.stft(y.T,fs=sr,nperseg=fft,noverlap=fft-step)
+    tr=(np.floor(tt/.5).astype(int)%2==0)&(np.mod(tt,.5)>.05)&(np.mod(tt,.5)<.45)
+    va=(np.floor(tt/.5).astype(int)%2==1)&(np.mod(tt,.5)>.05)&(np.mod(tt,.5)<.45)
+    eq_error=None;spec={}
+    if tr.any() and va.any():
+        pa=np.mean(np.abs(z[:,:,tr])**2,axis=2);pb=np.mean(np.abs(w[:,:,tr])**2,axis=2)
+        from scipy.ndimage import gaussian_filter1d
+        # Smooth across bins so the correction cannot memorize narrow details.
+        gain=np.sqrt((gaussian_filter1d(pa,2,axis=1)+1e-12)/(gaussian_filter1d(pb,2,axis=1)+1e-12))
+        gain=np.clip(gain,.25,4.)
+        before=float(np.mean(np.abs(z[:,:,va]-w[:,:,va])**2))
+        after=float(np.mean(np.abs(z[:,:,va]-w[:,:,va]*gain[:,:,None])**2))
+        spec=dict(before_complex_stft_mse=before,after_eq_complex_stft_mse=after,
+                  improvement_db=float(db(before)-db(after)))
+    # Track isolated source events with per-band energy and spatial changes
+    # on a 50 ms grid. Export a compact table for reasoning over sequences.
+    k=max(1,round(.05*sr));m=n//k
+    if m<2:return {}
+    a=x[:m*k].reshape(m,k,2);b=y[:m*k].reshape(m,k,2)
+    freq=np.fft.rfftfreq(k,1/sr)
+    window=np.hanning(k)[None,:,None]
+    pa=np.abs(np.fft.rfft(a*window,axis=1))**2/k**2
+    pb=np.abs(np.fft.rfft(b*window,axis=1))**2/k**2
+    edges=sorted(set(min(sr/2,v) for v in (0,250,1000,2000,4000,6000,12000,20000,24000)))
+    bands=[];ra=[];rb=[]
+    for lo,hi in zip(edges[:-1],edges[1:]):
+        mask=(freq>=lo)&((freq<=hi) if hi==sr/2 else (freq<hi))
+        if not mask.any():continue
+        bands.append(f"{lo:g}-{hi:g}Hz")
+        ra.append(pa[:,mask].sum((1,2)));rb.append(pb[:,mask].sum((1,2)))
+    ra=np.array(ra).T;rb=np.array(rb).T
+    A=db(ra+1e-10);B=db(rb+1e-10)
+    ild_a=db(np.mean(a*a,1)+1e-8);ild_b=db(np.mean(b*b,1)+1e-8)
+    ild_a=ild_a[:,0]-ild_a[:,1];ild_b=ild_b[:,0]-ild_b[:,1]
+    # Only rank bands within 50 dB of their own reference peak.
+    active=A>np.max(A,axis=0)[None]-50
+    deficit=np.where(active,np.maximum(A-B,0),0)
+    excess=np.where(active,np.maximum(B-A,0),0)
+    onset=np.maximum(np.diff(A,axis=0,prepend=A[:1]),0)
+    candidates=[]
+    for i in range(m):
+        score=max(float(deficit[i].max()),float(excess[i].max()),abs(float(ild_a[i]-ild_b[i])))
+        candidates.append((score,i))
+    worst=[];used=[]
+    for _,i in sorted(candidates,reverse=True):
+        if any(abs(i-j)<4 for j in used):continue
+        used.append(i)
+        worst.append(dict(time_seconds=round(i*k/sr,3),reference_band_db=A[i].round(2).tolist(),
+            reconstruction_band_db=B[i].round(2).tolist(),reference_onset_db=onset[i].round(2).tolist(),
+            reference_ild_db=float(ild_a[i]),reconstruction_ild_db=float(ild_b[i])))
+        if len(worst)>=8:break
+    return dict(counterfactual=dict(test_waveform_error_db=float(db(baseline)-db(refp)),
+                per_channel_gain=ga.tolist(),gain_only_improvement_db=float(db(baseline)-db(gainerr)),
+                common_delay_samples=lag,common_delay_ms=lag*1000/sr,common_delay_gain=g,
+                delay_plus_gain_improvement_db=float(db(baseline)-db(delayerr)),stationary_eq=spec),
+                local_event_map=dict(band_order=bands,interval_seconds=k/sr,
+                reference_band_db=A.round(1).tolist(),reconstruction_band_db=B.round(1).tolist(),
+                reference_ild_db=ild_a.round(1).tolist(),reconstruction_ild_db=ild_b.round(1).tolist(),
+                largest_discrepancies=worst))

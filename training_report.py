@@ -93,7 +93,7 @@ def pair_paths(folder):
 def audio_snapshot(root):
     import numpy as np
     import soundfile as sf
-    from acoustic_diagnostics import diagnose_pair
+    from acoustic_diagnostics import diagnose_pair, event_evidence
     from evaluation import audio_metrics
     files={};details=[];size=0
     folders=sorted((root/"runs").glob("*-samples"),key=lambda p:p.stat().st_mtime,reverse=True)
@@ -120,7 +120,7 @@ def audio_snapshot(root):
                 if size+cost>MAX_AUDIO_BYTES: break
                 hop={12000:512,24000:1024,48000:2048}[sr]
                 detail=dict(clip=tag,kind=kind,step=step,sample_rate=sr,seconds=len(x)/sr,run=folder.name,
-                            uploaded_seconds=min(len(x),max_frames)/sr,metrics=audio_metrics(x,y,sr),diagnostics=diagnose_pair(x,y,sr,hop))
+                            uploaded_seconds=min(len(x),max_frames)/sr,metrics=audio_metrics(x,y,sr),diagnostics=diagnose_pair(x,y,sr,hop),event_evidence=event_evidence(x,y,sr))
                 files.update(blobs);size+=cost;details.append(detail)
             except (OSError,ValueError,RuntimeError) as e:
                 print(f"Skipping incomplete audio pair: {type(e).__name__}",file=sys.stderr)

@@ -97,6 +97,22 @@ class Tests(unittest.TestCase):
             self.assertNotEqual([v[3] for v in x[1:]],[v[3] for v in y[1:]])
 
 
+    def test_counterfactual_events(self):
+        from acoustic_diagnostics import event_evidence
+        rng=np.random.default_rng(9)
+        x=rng.normal(0,.03,(24000,2))
+        y=x*.5
+        q=event_evidence(x,y,12000)
+        c=q["counterfactual"]
+        self.assertTrue(np.allclose(c["per_channel_gain"],2))
+        self.assertGreater(c["gain_only_improvement_db"],50)
+        self.assertEqual(c["common_delay_samples"],0)
+        self.assertEqual(len(q["local_event_map"]["reference_band_db"]),40)
+        y=np.roll(x,5,axis=0)*.5
+        q=event_evidence(x,y,12000)["counterfactual"]
+        self.assertEqual(q["common_delay_samples"],5)
+        self.assertGreater(q["delay_plus_gain_improvement_db"],50)
+
     def test_acoustic_diagnostics(self):
         from acoustic_diagnostics import diagnose_pair
         rng=np.random.default_rng(13)
