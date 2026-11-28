@@ -446,31 +446,60 @@ def train_codec(a):
 
 
 def prepare(a):
+    codec_hash=file_hash(a.codec)
     ae=load_codec(a.codec,a.device)
     m,fingerprint=manifest(a.input,"pcm-v1")
     ck=torch.load(a.codec,map_location="cpu",weights_only=True)
+    if file_hash(a.codec)!=codec_hash: raise ValueError("Codec changed while loading; finish training or copy a stable checkpoint")
     if ck["cache"]!=fingerprint: raise ValueError("Codec must be trained on this PCM cache to preserve held-out split")
     if m["sample_rate"]!=SR: raise ValueError("PCM rate does not match codec")
     out=Path(a.cache)
-    if out.exists() and any(out.iterdir()): raise ValueError("Use new empty latent cache")
-    out.mkdir(parents=True,exist_ok=True)
-    rows=[]
-    # Blockwise encoding with context; preserve chronological order.
+    stage=out/"partial.json"
+    final=out/"manifest.json"
+    settings=dict(kind="latent-v1",sample_rate=SR,hop=HOP,dim=DIM,codec_hash=codec_hash,
+                  source_cache=fingerprint,holdout=ck["holdout"],min_seconds=a.min_seconds)
     eligible=[row for row in m["entries"] if row["frames"]//HOP>=frames(a.min_seconds)]
+    if not eligible: raise ValueError("No eligible latents")
+    rows=[]
+    if a.resume:
+        if final.exists():
+            done=json.loads(final.read_text())
+            if any(done.get(k)!=v for k,v in settings.items()): raise ValueError("Completed cache settings differ")
+            print("Latent cache already complete");return
+        if not stage.exists(): raise ValueError("No partial latent cache to resume")
+        partial=json.loads(stage.read_text())
+        if any(partial.get(k)!=v for k,v in settings.items()): raise ValueError("Resume requires the same codec, PCM cache and settings")
+        rows=partial["entries"]
+        if len(rows)>len(eligible): raise ValueError("Invalid partial cache length")
+        for row,expected in zip(rows,eligible):
+            if row["file"]!=expected["file"] or row["frames"]!=expected["frames"]//HOP:
+                raise ValueError("Partial latent cache ordering differs")
+            z=np.load(out/row["file"],mmap_mode="r")
+            if z.shape!=(DIM,row["frames"]) or z.dtype!=np.float16 or not np.isfinite(z).all():
+                raise ValueError("Invalid partial latent file "+row["file"])
+    elif out.exists() and any(out.iterdir()): raise ValueError("Use new empty latent cache or --resume")
+    out.mkdir(parents=True,exist_ok=True)
+    atomic_json(stage,dict(settings,entries=rows))
     started=time.monotonic()
-    progress=Progress(0,len(eligible),started,interval=10)
-    for row in eligible:
-        pcm=np.load(Path(a.input)/row["file"],mmap_mode="r")
-        n=pcm.shape[-1]//HOP
-        if n<frames(a.min_seconds): continue
-        z=encode_blocks(ae,pcm)
-        if np.abs(z).max()>np.finfo(np.float16).max: raise RuntimeError("Latents exceed float16 range")
-        np.save(out/row["file"],z.astype(np.float16))
-        rows.append(dict(row,frames=n))
-        progress.report(len(rows),force=len(rows)==len(eligible))
-    if not rows: raise ValueError("No eligible latents")
-    atomic_json(out/"manifest.json",dict(kind="latent-v1",sample_rate=SR,hop=HOP,dim=DIM,
-        codec_hash=file_hash(a.codec),holdout=ck["holdout"],entries=rows))
+    progress=Progress(len(rows),len(eligible),started,interval=10)
+    try:
+        for row in eligible[len(rows):]:
+            pcm=np.load(Path(a.input)/row["file"],mmap_mode="r")
+            n=pcm.shape[-1]//HOP
+            z=encode_blocks(ae,pcm)
+            if np.abs(z).max()>np.finfo(np.float16).max: raise RuntimeError("Latents exceed float16 range")
+            tmp=out/(row["file"]+".tmp")
+            with tmp.open("wb") as f: np.save(f,z.astype(np.float16))
+            tmp.replace(out/row["file"])
+            rows.append(dict(row,frames=n))
+            atomic_json(stage,dict(settings,entries=rows))
+            progress.report(len(rows),force=len(rows)==len(eligible))
+    except KeyboardInterrupt:
+        print(f"Saved {len(rows)}/{len(eligible)} chunks. Resume with identical command plus --resume.",flush=True)
+        return
+    if file_hash(a.codec)!=codec_hash: raise RuntimeError("Codec changed during preparation; restore the exact original checkpoint before resuming")
+    stage.replace(final)
+    print(f"Prepared {len(rows)} latent chunks; {sum(r['frames'] for r in rows)*HOP/SR/3600:.2f} audio hours",flush=True)
 
 
 def read_cache(cache):
@@ -814,6 +843,56 @@ def inspect_latents(a):
     print(f"Latent effective rank: {report['train']['effective_rank']:.2f}/{DIM}; held-out: {report['holdout']['effective_rank']:.2f}/{DIM}")
 
 
+def evaluate_prior(a):
+    ck=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
+    if ck["step"]<1: raise ValueError("Prior has no training updates")
+    m,fingerprint=read_cache(a.cache)
+    if fingerprint!=ck["cache"]: raise ValueError("Use the exact latent cache used to train this prior")
+    if file_hash(a.codec)!=ck["codec_hash"]: raise ValueError("Wrong codec checkpoint")
+    n=ck["frames"]
+    _,va=split_entries(m["entries"],n,ck["seed"],set(m["holdout"]))
+    model=Prior(**ck["config"]).to(a.device)
+    using_ema="ema" in ck and not a.raw_weights
+    model.load_state_dict(ck["ema"] if using_ema else ck["model"])
+    model.eval()
+    mean,std=ck["mean"].to(a.device),ck["std"].to(a.device)
+    ae=load_codec(a.codec,a.device)
+    out=Path(a.output);out.mkdir(parents=True,exist_ok=True)
+    rng=Windows(a.cache,va,n,a.seed+1)
+    fixed=(rng.batch(a.clips).to(a.device)-mean)/std
+    diagnostics=validate_flow(model,fixed,a.seed+2)
+    prefix=n//model.patch//2*model.patch
+    groups={"reference":[],"generated":[],"shuffled":[]}
+    if model.conditional and prefix>0: groups["continued"]=[]
+    reports=[]
+    for i in range(a.clips):
+        ref=fixed[i]
+        gen=sample(model,n,a.steps,a.seed+i,a.device,solver=a.solver)
+        shuffle_gen=torch.Generator(device=a.device).manual_seed(a.seed+i+10000)
+        order=torch.randperm(n//model.patch,device=a.device,generator=shuffle_gen)
+        shuffled=ref.reshape(-1,model.patch,DIM)[order].reshape(n,DIM)
+        variants={"reference":ref,"generated":gen,"shuffled":shuffled}
+        if "continued" in groups:
+            variants["continued"]=sample(model,n,a.steps,a.seed+i,a.device,ref[:prefix],solver=a.solver)
+        clip={}
+        for label,x in variants.items():
+            if not torch.isfinite(x).all(): raise RuntimeError("Nonfinite evaluation sample "+label)
+            groups[label].append(x)
+            z=(x*std+mean).T.cpu().numpy()
+            write_audio(out/f"clip-{i+1:02d}.{label}.wav",decode_blocks(ae,z))
+            # Compare unknown suffix separately to avoid flattering the
+            # continuation scores with its copied reference prefix.
+            clip[label]=temporal_features(x[None,prefix:] if prefix else x[None],SR/HOP)
+        reports.append(clip)
+    summary={k:temporal_features(torch.stack(v),SR/HOP) for k,v in groups.items()}
+    suffix={k:temporal_features(torch.stack(v)[:,prefix:] if prefix else torch.stack(v),SR/HOP) for k,v in groups.items()}
+    atomic_json(out/"report.json",dict(checkpoint_hash=file_hash(a.checkpoint),codec_hash=ck["codec_hash"],
+        ema_weights=using_ema,context_seconds=n*HOP/SR,prefix_seconds=prefix*HOP/SR,seed=a.seed,
+        solver=a.solver,sampling_steps=a.steps,flow_validation=diagnostics,whole_window=summary,
+        unknown_suffix=suffix,clips=reports))
+    print(f"Saved {out/'report.json'}; shuffled reference is an ordering ablation, not an audio-quality baseline")
+
+
 def mark(a):
     p = Path(a.audio)
     info = json.loads(p.with_suffix(".json").read_text())
@@ -908,6 +987,7 @@ def main():
     q.add_argument("input"); q.add_argument("cache")
     q.add_argument("--codec",required=True)
     q.add_argument("--min-seconds",type=positive,default=15)
+    q.add_argument("--resume",action="store_true",help="Continue partially prepared latent cache")
     q = command("train",train)
     q.add_argument("cache"); q.add_argument("checkpoint")
     q.add_argument("--seconds",type=positive,default=60)
@@ -930,6 +1010,11 @@ def main():
     q.add_argument("--logdir",help="Override default run-specific TensorBoard directory")
     q.add_argument("--no-tensorboard",action="store_true")
     q.add_argument("--resume",action="store_true")
+    q = command("evaluate-prior",evaluate_prior)
+    q.add_argument("cache"); q.add_argument("checkpoint"); q.add_argument("output"); q.add_argument("--codec",required=True)
+    q.add_argument("--clips",type=integer,default=4); q.add_argument("--steps",type=integer,default=32)
+    q.add_argument("--seed",type=int,default=42); q.add_argument("--solver",choices=["euler","heun"],default="euler")
+    q.add_argument("--raw-weights",action="store_true")
     q = command("generate",generate)
     q.add_argument("checkpoint"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive)

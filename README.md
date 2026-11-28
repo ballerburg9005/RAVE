@@ -88,3 +88,11 @@ Open http://127.0.0.1:8765. Play the generated stereo WAV, press 1/2/3 for tingl
 ## Prior stability and diagnostics
 
 New priors track exponential-moving-average weights (default 0.999, warmup); validation and generation use EMA, with --raw-weights for an ablation. Older checkpoints load raw weights and can resume with a freshly initialized EMA. Uniform flow-time sampling is still the reference; --time-distribution logit-normal is an experimental 80% logit-normal / 20% uniform mixture. Resume requires the same distribution and EMA decay. Validation measures velocity errors at t=.1,.5,.9,.99 using identical held-out noise, compares against the analytic i.i.d. Gaussian predictor, and compares intact vs patch-reversed known prefixes. A positive prefix gain suggests sensitivity to ordering but is not proof of semantic understanding. Generated/reference latent statistics include temporal autocorrelation and changes at 0.1/1/5/15/30 seconds. Inspect TensorBoard flow_validation, generated_latents, and reference_latents. --solver heun provides a second-order sampler at twice the evaluations per step, for comparisons at equal model-evaluation budgets. Euler stays default. The default prior step cap is now 100000; --minutes still limits wall-clock training. No codec checkpoint changes.
+
+## Prior evaluation and robust latent preparation
+
+```sh
+python asmr.py prepare pcm12 lat12 --codec runs/codec12-b64.pt
+python asmr.py evaluate-prior lat12 runs/prior12.pt runs/prior-eval --codec runs/codec12-b64.pt --clips 4
+```
+Preparation now commits each latent chunk atomically and maintains partial.json. Ctrl-C preserves completed chunks; repeat with --resume. The final manifest only appears on completion; do not change the codec during extraction. Evaluation requires the exact latent cache and codec used for training and generates held-out references, unconditional samples, patch-shuffled reference ablations, and continuation samples with real held-out prefixes. JSON statistics cover full sequences and generated suffixes separately; the copied prefix cannot artificially improve the suffix scores. Shuffling is a temporal-order ablation, not a fair audio-quality baseline. Listen to generated and original clips; no automatic metric establishes ASMR efficacy.
