@@ -2,6 +2,10 @@
 
 Offline stereo ASMR generation from actual recordings. RAVE v2-small-derived waveform VAE and independent long-context flow prior. No general-purpose pretrained models, spectrogram vocoder, real-time interfaces or export stack. Original RAVE preserved on [archive/upstream-rave](https://github.com/ballerburg9005/RAVE/tree/archive/upstream-rave).
 
+## Temporal target
+
+The 15–60 second prior is a local event model, not a session duration limit. The working hypothesis is a multi-step initiation of receptivity followed by sparse maintenance cues over minutes. Future session-level planning and continuous generation must preserve that distinction; tingle feedback is not the same as receptive-state feedback. See [RESEARCH.md](RESEARCH.md). The current baseline does not yet implement multi-minute continuation or listener-state tracking.
+
 ## Install (Linux, RTX 3090)
 ```sh
 python3.11 -m venv .venv
