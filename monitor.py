@@ -31,15 +31,25 @@ class Monitor:
                     except (ValueError,KeyError,TypeError): continue
             samples=p.parent/(p.stem+"-samples")
             ref=samples/"reference.wav"
-            if ref.exists():
-                x,sr=sf.read(ref,always_2d=True,dtype="float32")
-                self.audio("audio/reference",x,sr,0)
             for f in sorted(samples.glob("step-*.wav")):
                 try: step=int(f.stem.split("-")[1])
                 except ValueError: continue
-                if step<=resume_step:
-                    x,sr=sf.read(f,always_2d=True,dtype="float32")
-                    self.audio("audio/reconstruction" if ref.exists() else "audio/generated",x,sr,step)
+                if step>resume_step: continue
+                x,sr=sf.read(f,always_2d=True,dtype="float32")
+                paired=samples/f"step-{step}.reference.wav"
+                if not paired.exists():
+                    # Older layouts use a fixed reference. Only import a
+                    # pair when its geometry matches, never guess a rotating ref.
+                    paired=next((p for p in (samples/"legacy-reference.wav",samples/"pre-combined-reference.wav",ref)
+                                 if p.exists() and sf.info(p).frames==len(x) and sf.info(p).samplerate==sr),None)
+                if paired is not None and paired.exists():
+                    original,rate=sf.read(paired,always_2d=True,dtype="float32")
+                    if original.shape!=x.shape or rate!=sr: continue
+                    gain=1/max(1.,float(np.abs(original).max()),float(np.abs(x).max()))
+                    self.audio("audio/reference",original*gain,sr,step)
+                    self.audio("audio/reconstruction",x*gain,sr,step)
+                elif not ref.exists():
+                    self.audio("audio/generated",x,sr,step)
             self.writer.flush()
 
     def scalars(self,step,**values):

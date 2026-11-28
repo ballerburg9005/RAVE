@@ -17,6 +17,35 @@ from refinement import MultiScaleCritic, refine_update
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_combined_preview(self):
+        import asmr
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)
+            asmr.geometry(12000,512,32)
+            clips=[]
+            for i,duration in enumerate((3,6,12)):
+                audio=np.full((2,asmr.frames(duration)*512),.01*(i+1),np.float32)
+                clips.append(("anchors" if i==0 else "rotating",duration,audio,dict(source=str(i))))
+            a=SimpleNamespace(seed=42)
+            class Recorder:
+                def __init__(self): self.tracks={}
+                def audio(self,tag,x,sr,step): self.tracks[tag]=x
+                def scalars(self,*args,**kwargs): pass
+            m=Recorder()
+            with patch("asmr.panel_selection",return_value=clips),patch("asmr.encode_blocks",side_effect=lambda ae,x:x),patch("asmr.decode_blocks",side_effect=lambda ae,z:z.T*.5):
+                asmr.preview_panel(a,None,[],out,7,m,512)
+            x,sr=sf.read(out/"reference.wav",always_2d=True)
+            y,_=sf.read(out/"step-7.wav",always_2d=True)
+            ref,_=sf.read(out/"step-7.reference.wav",always_2d=True)
+            self.assertEqual(x.shape,(258000,2))
+            self.assertTrue(np.array_equal(x,ref))
+            self.assertTrue(np.allclose(y,x*.5))
+            self.assertTrue(np.all(x[36000:39000]==0))
+            self.assertEqual(set(m.tracks),{"audio/reference","audio/reconstruction"})
+            info=json.loads((out/"preview-latest.json").read_text())
+            self.assertEqual([v["combined_start_seconds"] for v in info["clips"]],[0,3.25,9.5])
+
     def test_preview_schedule(self):
         from types import SimpleNamespace
         import asmr

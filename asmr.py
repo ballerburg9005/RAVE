@@ -390,6 +390,9 @@ def panel_selection(a,va,step,n):
 
 def preview_panel(a,ae,va,out,step,monitor,n):
     panel=[]
+    refs=[];recs=[]
+    gap=np.zeros((round(SR*.25),2),dtype=np.float32)
+    cursor=0
     for i,(kind,seconds,audio,meta) in enumerate(panel_selection(a,va,step,n)):
         label=f"clip-{i+1:02d}"
         folder=out/(f"anchors-{audio.shape[-1]}-{a.seed}" if kind=="anchors" else f"rotating/step-{step}")/label
@@ -400,20 +403,13 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         audio=audio[:,:length];y=y[:length]
         if not ref.exists(): write_audio(ref,audio.T)
         write_audio(rec,y)
-        if i==0 and kind=="anchors":
-            # Top-level convenience filenames now refer to the short anchor.
-            # Keep the old one-second reference for earlier root-level WAVs.
-            old=out/"reference.wav"
-            if old.exists() and sf.info(old).frames!=length and not (out/"legacy-reference.wav").exists():
-                shutil.copyfile(old,out/"legacy-reference.wav")
-            write_audio(old,audio.T)
-            write_audio(out/f"step-{step}.wav",y)
-        tag=f"{kind}/{label}"
-        monitor.audio(tag+"/reference",audio.T,SR,step)
-        monitor.audio(tag+"/reconstruction",y,SR,step)
+        if refs:
+            refs.append(gap);recs.append(gap);cursor+=len(gap)
+        start_sample=cursor
+        refs.append(audio.T);recs.append(y);cursor+=length
         q=audio_metrics(audio.T,y,SR)
         detail=diagnose_pair(audio.T,y,SR,HOP)
-        item=dict(meta,kind=kind,clip=label,requested_seconds=seconds,seconds=length/SR,reference=str(ref.relative_to(out)),reconstruction=str(rec.relative_to(out)),diagnostics=detail,**q)
+        item=dict(meta,kind=kind,clip=label,requested_seconds=seconds,seconds=length/SR,combined_start_seconds=start_sample/SR,combined_end_seconds=cursor/SR,reference=str(ref.relative_to(out)),reconstruction=str(rec.relative_to(out)),diagnostics=detail,**q)
         panel.append(item)
     for kind,prefix in (("anchors","diverse_validation"),("rotating","rotating_validation")):
         group=[q for q in panel if q["kind"]==kind]
@@ -423,7 +419,26 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         for key in ("envelope_correlation","coherence_error","fine_structure_correlation","excess_grid_modulation_db"):
             monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q["diagnostics"]["summary"][key] for q in group]))})
     if panel:
-        payload=dict(step=step,sample_rate=SR,hop=HOP,clips=panel)
+        reference=np.concatenate(refs,axis=0)
+        reconstruction=np.concatenate(recs,axis=0)
+        old=out/"reference.wav"
+        if old.exists() and sf.info(old).frames!=len(reference):
+            archive=out/"pre-combined-reference.wav"
+            if not archive.exists(): shutil.copyfile(old,archive)
+        paired_ref=out/f"step-{step}.reference.wav"
+        paired_rec=out/f"step-{step}.wav"
+        write_audio(paired_ref,reference)
+        write_audio(paired_rec,reconstruction)
+        write_audio(old,reference)
+        # One common gain for both playback tracks prevents clipping while
+        # retaining relative loudness. Float WAVs on disk stay unmodified.
+        gain=1/max(1.,float(np.abs(reference).max()),float(np.abs(reconstruction).max()))
+        monitor.audio("audio/reference",reference*gain,SR,step)
+        monitor.audio("audio/reconstruction",reconstruction*gain,SR,step)
+        monitor.scalars(step,**{"validation/playback_gain":gain})
+        payload=dict(step=step,sample_rate=SR,hop=HOP,clips=panel,
+                     combined_reference=paired_ref.name,combined_reconstruction=paired_rec.name,
+                     combined_seconds=len(reference)/SR,gap_seconds=.25,playback_gain=gain)
         atomic_json(out/"panels"/f"step-{step}.json",payload)
         atomic_json(out/"preview-latest.json",payload)
 
