@@ -17,7 +17,7 @@ import soundfile as sf
 import torch
 from torch import nn
 from codec import Codec, AudioLoss
-from artifacts import profile, opus_roundtrip
+from artifacts import profile, codec_roundtrip
 from progress import Progress
 from monitor import Monitor
 from evaluation import audio_metrics, latent_report
@@ -252,12 +252,13 @@ def degrade(a):
     for row in m["entries"]:
         x=np.load(Path(a.cache)/row["file"],mmap_mode="r")
         kbps=rng.choice(a.bitrates)
-        y=opus_roundtrip(x,m["sample_rate"],kbps)
+        codec=rng.choice(a.codecs) if len(a.codecs)>1 else a.codecs[0]
+        y=codec_roundtrip(x,m["sample_rate"],kbps,codec)
         np.save(out/row["file"],y)
-        rows.append(dict(file=row["file"],kbps=kbps,frames=row["frames"]))
-        print(f"{row['file']}: Opus {kbps} kbps",flush=True)
+        rows.append(dict(file=row["file"],kbps=kbps,codec=codec,frames=row["frames"]))
+        print(f"{row['file']}: {codec} {kbps} kbps",flush=True)
     atomic_json(out/"manifest.json",dict(kind="degradation-v1",source_cache=fingerprint,entries=rows,
-        sample_rate=m["sample_rate"],codec="libopus",seed=a.seed))
+        sample_rate=m["sample_rate"],codecs=a.codecs,seed=a.seed))
 
 
 def check_checkpoint(a):
@@ -981,7 +982,8 @@ def main():
     q.add_argument("cache"); q.add_argument("output")
     q = command("degrade",degrade,False)
     q.add_argument("cache"); q.add_argument("output")
-    q.add_argument("--bitrates",type=integer,nargs="+",default=[24,32,48,64,96])
+    q.add_argument("--bitrates",type=integer,nargs="+",default=[32,48,64,96])
+    q.add_argument("--codecs",nargs="+",choices=["opus","mp3","aac"],default=["opus"],help="Synthetic codec corruption types")
     q.add_argument("--seed",type=int,default=42)
     q = command("train-codec",train_codec)
     q.add_argument("cache"); q.add_argument("checkpoint")
@@ -995,7 +997,7 @@ def main():
     q.add_argument("--every",type=integer,default=500)
     q.add_argument("--lr",type=positive,default=3e-4)
     q.add_argument("--beta",type=positive,default=1e-4)
-    q.add_argument("--degraded",help="Optional paired Opus degradation cache")
+    q.add_argument("--degraded",help="Optional paired lossy-codec degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--audio-clips",type=integer,default=6,help="Number of diverse held-out audio previews")
     q.add_argument("--audio-seconds",type=positive,default=10,help="Duration of each diverse validation preview")
@@ -1056,6 +1058,7 @@ def main():
     q.add_argument("audio"); q.add_argument("time",type=float)
     q.add_argument("--score",type=int,choices=[-1,0,1,2,3],default=1)
     a = p.parse_args()
+    if a.command=="degrade" and "mp3" in a.codecs and any(b<32 or b>320 for b in a.bitrates): p.error("MP3 test bitrates must be 32–320 kbps")
     if a.command=="train-codec" and not 0<=a.degrade_prob<=1: p.error("--degrade-prob must be 0..1")
     if a.command=="train" and not 0<=a.ema_decay<1: p.error("--ema-decay must be in [0,1)")
     if a.command == "train" and a.width % 32:

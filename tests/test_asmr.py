@@ -7,7 +7,7 @@ import torch
 import soundfile as sf
 from asmr import main, Prior, flow_loss, sample, sample_session, audio_chunks, geometry
 from codec import Codec, AudioLoss
-from artifacts import profile, opus_roundtrip
+from artifacts import profile, opus_roundtrip, codec_roundtrip
 from unittest.mock import patch
 from progress import Progress, duration
 from monitor import Monitor
@@ -148,6 +148,18 @@ class Tests(unittest.TestCase):
         y=opus_roundtrip(x,sr,96)
         c=correlate(y[0],x[0],mode="full")
         self.assertLessEqual(abs(np.argmax(c)-(x.shape[-1]-1)),1)
+    def test_mp3_aac_alignment(self):
+        from scipy.signal import correlate
+        for sr in (12000,24000,48000):
+            x=np.random.default_rng(7).normal(0,.1,(2,sr+17)).astype(np.float32)
+            for codec in ("mp3","aac"):
+                y=codec_roundtrip(x,sr,96,codec)
+                self.assertEqual(y.shape,x.shape)
+                self.assertTrue(np.isfinite(y).all())
+                for ch in range(2):
+                    lag=np.argmax(correlate(y[ch],x[ch],mode="full"))-(x.shape[-1]-1)
+                    self.assertLessEqual(abs(lag),1)
+
     def test_conditional_prior(self):
         m=Prior(32,1,8,4,conditional=True)
         x=torch.randn(2,16,8)

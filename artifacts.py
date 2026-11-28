@@ -1,5 +1,7 @@
 """Source diagnostics and paired real-codec degradation; no pretrained restoration."""
 import subprocess
+import tempfile
+from pathlib import Path
 import numpy as np
 from scipy.signal import welch
 
@@ -40,3 +42,28 @@ def opus_roundtrip(x,sr,kbps):
     if y.shape[-1]!=x.shape[0] or not np.isfinite(y).all():
         raise RuntimeError(f"Opus length/finite check failed: {y.shape[-1]} vs {x.shape[0]}")
     return y
+
+
+def codec_roundtrip(x,sr,kbps,codec):
+    """Synthetic paired corruption at known codec/bitrate.
+    MP3 and AAC use seekable files so delay/padding metadata can be finalized.
+    AAC may retain one partial frame of padding; trim tail, never guess a shift.
+    """
+    if codec=="opus": return opus_roundtrip(x,sr,kbps)
+    if codec not in ("mp3","aac"): raise ValueError("Unknown lossy codec")
+    if sr not in (12000,24000,48000): raise ValueError("Unsupported training rate")
+    pcm=np.ascontiguousarray(x.T,dtype="<f4")
+    enc,ext=("libmp3lame","mp3") if codec=="mp3" else ("aac","m4a")
+    with tempfile.TemporaryDirectory(prefix="asmr-codec-") as tmp:
+        path=Path(tmp)/("audio."+ext)
+        subprocess.run(["ffmpeg","-nostdin","-v","error","-f","f32le","-ar",str(sr),
+            "-ac","2","-i","pipe:0","-ar","48000","-c:a",enc,"-b:a",f"{kbps}k",
+            "-y",str(path)],input=pcm.tobytes(),capture_output=True,check=True)
+        raw=subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(path),
+            "-ar",str(sr),"-ac","2","-f","f32le","pipe:1"],capture_output=True,check=True).stdout
+    y=np.frombuffer(raw,dtype="<f4").reshape(-1,2).T
+    extra=y.shape[-1]-pcm.shape[0]
+    max_padding=0 if codec=="mp3" else 1024*sr//48000+1
+    if not 0<=extra<=max_padding or not np.isfinite(y).all():
+        raise RuntimeError(f"{codec} unexpected length/finite check: {y.shape[-1]} vs {pcm.shape[0]}")
+    return y[:,:pcm.shape[0]].copy()

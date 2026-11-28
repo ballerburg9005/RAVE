@@ -102,3 +102,11 @@ Preparation now commits each latent chunk atomically and maintains partial.json.
 The short reference.wav remains as a legacy comparable checkpoint sample. Each validation now also writes six deterministic, 10-second held-out clips by default under <checkpoint>-samples/diverse/clip-NN and TensorBoard diverse/clip-NN, covering distinct source recordings and varying RMS, dynamics and stereo differences (not semantic labels). Each clip has its own reference and reconstruction history. JSON and TensorBoard report averaged held-out waveform/stereo/spectral metrics. Change --audio-clips and --audio-seconds without changing training geometry or checkpoint compatibility. Training still samples random contiguous crops across training recordings, weighted by number of available windows; no validation clips enter training. For active jobs use evaluate on a stable copied checkpoint rather than changing the running process.
 
 24 and 48 kHz are supported baseline rates, not verified HQ models. The codec has no trained adversarial refinement or validated restoration of pre-existing source compression. The higher-rate tests exercise shapes and gradients only; real audio fidelity is a separate gate.
+
+## Multi-codec restoration experiment
+
+```sh
+python asmr.py degrade pcm12 degraded12-mixed --codecs opus mp3 aac --bitrates 32 48 64 96
+python asmr.py train-codec pcm12 runs/codec12-robust.pt --degraded degraded12-mixed --degrade-prob .35 --minutes 180
+``
+MP3 uses a seekable file with Xing/LAME delay and padding metadata; AAC uses an M4A container, and only validated trailing frame padding is trimmed. Tests check exact sample count and alignment with broadband stereo noise at all supported rates. This adds real codec artifacts to training pairs, not a guarantee of recovering missing information from already-lossy YouTube recordings. Clean stereo originals (WAV/FLAC from an actual lossless recording workflow) are needed for a meaningful supervised restoration benchmark. Do not overwrite the baseline or reuse a prior trained on different codec weights.
