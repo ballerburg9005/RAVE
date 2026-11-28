@@ -185,3 +185,14 @@ Public audio reports now include a time-resolved 50 ms energy/ILD map with the e
 ## Fixed comparison panel and recovery of previous references (current default)
 
 The 3/6/12-second panel is now entirely fixed by default. Training still samples random crops. To keep the exact earlier rotating examples from step 6000 (including a recognizable spoken segment), resume with `--preview-from-step 6000`. The original PCM offsets are recovered from panels/step-6000.json and checked against the saved reference WAVs. A persistent preview-pinned.json makes later resumes use the same panel without repeating the flag. To select a different earlier panel, specify its step; to reset to the default, remove only preview-pinned.json. Explicit --rotating-clips still supports random previews in unpinned runs. Fixed-panel metrics have a separate TensorBoard prefix fixed_panel_validation, since they are not comparable with old rotating or 3-second-only curves. Older step-specific reference and reconstruction WAVs remain intact. No training objective or checkpoint geometry is changed.
+
+## Learning-rate continuation and matched experiments
+
+An explicit --lr now overrides the restored AdamW rate on codec resume, retaining moments and RNG. Omitting --lr preserves the checkpoint's rate (fresh runs default to 3e-4). Earlier versions silently restored the old rate. To compare rates without modifying your model:
+
+```sh
+python asmr.py compare-codec-lr pcm12 runs/lr-spatial --codec runs/codec12-spatial.pt --rates .0001 .00003 .00001 --steps 300
+python training_report.py --publish
+```
+
+Each candidate starts from identical model/optimizer/RNG state and uses identical random crops, with separate held-out recordings and a fixed evaluation panel. Reports include per-clip results, gradient norms, clipping rate and learning curves; no model is overwritten. This is a short screening experiment, not a proof of long-term convergence. Currently supports clean-input base codec checkpoints only. Run without simultaneous GPU training for accurate throughput and memory.

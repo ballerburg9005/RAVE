@@ -527,7 +527,7 @@ def train_codec(a):
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
     lossfn=AudioLoss(SR).to(a.device)
     spatialfn=SpatialLoss(SR).to(a.device)
-    opt=torch.optim.AdamW(ae.parameters(),lr=a.lr)
+    opt=torch.optim.AdamW(ae.parameters(),lr=a.lr if a.lr is not None else 3e-4)
     step=0
     parent_hash=None
     init_step=0
@@ -550,10 +550,13 @@ def train_codec(a):
         if ck.get("spatial_weight",0.)!=a.spatial_weight: raise ValueError("Use same --spatial-weight to resume; fork with --init-from to change objective")
         parent_hash=ck.get("parent_hash");init_step=ck.get("init_step",0)
         ae.load_state_dict(ck["model"]);opt.load_state_dict(ck["optimizer"]);step=ck["step"]
+        if a.lr is not None:
+            for group in opt.param_groups: group["lr"]=a.lr
         train_set.rng.setstate(ck["rng"])
         torch.set_rng_state(ck["torch_rng"].cpu())
         if a.device.startswith("cuda") and ck["cuda_rng"] is not None:
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
+    print(f"Effective learning rate: {opt.param_groups[0]['lr']:.6g}",flush=True)
     def checkpoint():
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",config=config,cache=fingerprint,seed=a.seed,
             crop=n,batch=a.batch,beta=a.beta,spatial_weight=a.spatial_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
@@ -602,7 +605,7 @@ def train_codec(a):
             print(f"spatial validation: envelope={vterms['envelope'].item():.4f} ILD={vterms['ild'].item():.4f} relative phase/coherence={vterms['complex_spatial'].item():.4f}",flush=True)
             monitor.scalars(step,**{"spatial/validation_"+k:v.item() for k,v in vterms.items()})
             checkpoint()
-            append_log(a.checkpoint,dict(step=step,spatial_val=vsp.item(),recon=recon.item(),kl=kl.item(),val=val,elapsed_seconds=elapsed,steps_per_second=(step-initial_step)/max(elapsed,.001),peak_vram_gib=mem))
+            append_log(a.checkpoint,dict(step=step,lr=opt.param_groups[0]["lr"],spatial_val=vsp.item(),recon=recon.item(),kl=kl.item(),val=val,elapsed_seconds=elapsed,steps_per_second=(step-initial_step)/max(elapsed,.001),peak_vram_gib=mem))
             ref=fixed[0].T.cpu().numpy(); rec=y[0].T.cpu().numpy()
             monitor.scalars(step,**{"validation/loss":val,"performance/peak_vram_gib":mem,"validation/reconstruction_peak":float(np.abs(rec).max())})
             preview_panel(a,ae,va,out,step,monitor,n)
@@ -611,6 +614,92 @@ def train_codec(a):
     monitor.close()
     signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
+
+
+def compare_codec_lr(a):
+    """Paired short experiments from the same optimizer, model and RNG state."""
+    if len(set(a.rates))!=len(a.rates): raise ValueError("Use distinct rates")
+    source_hash=file_hash(a.codec)
+    ck=torch.load(a.codec,map_location="cpu",weights_only=True)
+    if file_hash(a.codec)!=source_hash: raise ValueError("Checkpoint changed while loading")
+    if ck.get("kind")!="rave-offline-v1" or ck.get("stage")=="refinement" or ck["step"]<1:
+        raise ValueError("Expected a trained base codec with AdamW state")
+    if ck.get("degradation_hash") is not None:
+        raise ValueError("Learning-rate experiment currently supports clean-input training checkpoints only")
+    m,fingerprint=manifest(a.cache,"pcm-v1")
+    if fingerprint!=ck["cache"]: raise ValueError("Use original PCM cache")
+    n,batch=ck["crop"],ck["batch"]
+    tr,va=split_entries(m["entries"],n,ck["seed"],set(ck["holdout"]))
+    sr=ck["config"]["sr"]
+    holdout=choose_clips(a.cache,va,n,len({r["source"] for r in va})*a.per_source,a.seed)
+    if not holdout: raise ValueError("Empty holdout")
+    out=Path(a.output);out.mkdir(parents=True,exist_ok=True)
+    torch.set_float32_matmul_precision("high")
+    lossfn=AudioLoss(sr).to(a.device);spatialfn=SpatialLoss(sr).to(a.device)
+    weight=ck.get("spatial_weight",0.)
+    beta=ck["beta"]
+    bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
+    fixed=[torch.from_numpy(audio[None]).to(a.device) for audio,_ in holdout]
+    def validate(model):
+        model.eval()
+        results=[]
+        with torch.no_grad():
+            for x in fixed:
+                mu,logvar=model.distribution(x)
+                y=model.decode(mu)
+                recon=lossfn(x,y)
+                sp,terms=spatialfn(x,y)
+                kl=.5*(mu.square()+logvar.exp()-logvar-1).mean()
+                xx=x[0].T.cpu().numpy();yy=y[0].T.cpu().numpy()
+                q=audio_metrics(xx,yy,sr)
+                results.append(dict(recon=recon.item(),spatial=sp.item(),objective=(recon+weight*sp+beta*kl).item(),
+                                    envelope=terms["envelope"].item(),ild=terms["ild"].item(),
+                                    complex_spatial=terms["complex_spatial"].item(),**{k:q[k] for k in
+                                    ("snr_db","local_ild_error_db","local_rms_error_db","spectral_log_error_db","local_correlation_error")}))
+        mean={k:float(np.mean([v[k] for v in results])) for k in results[0]}
+        return dict(mean=mean,per_clip=results)
+    initial=None;results={}
+    for rate in a.rates:
+        # load_state_dict can alias CPU tensors; deep-copy optimizer state for
+        # each branch so candidates cannot contaminate the starting point.
+        import copy
+        model=Codec(**ck["config"]).to(a.device)
+        model.load_state_dict(ck["model"])
+        opt=torch.optim.AdamW(model.parameters(),lr=rate)
+        opt.load_state_dict(copy.deepcopy(ck["optimizer"]))
+        for group in opt.param_groups: group["lr"]=rate
+        windows=Windows(a.cache,tr,n,ck["seed"]+1);windows.rng.setstate(ck["rng"])
+        torch.set_rng_state(ck["torch_rng"].cpu())
+        if a.device.startswith("cuda"):
+            if ck.get("cuda_rng") is not None: torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
+            else: torch.cuda.manual_seed(a.seed)
+        if initial is None: initial=validate(model)
+        curve=[];grads=[];losses=[]
+        for step in range(1,a.steps+1):
+            model.train()
+            x=windows.batch(batch).transpose(1,2).contiguous().to(a.device)
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
+                y,kl=model(x)
+            recon=lossfn(x,y);sp,_=spatialfn(x,y)
+            loss=recon+weight*sp+beta*min(1,(ck["step"]+ck.get("init_step",0)+step)/1000)*kl
+            if not torch.isfinite(loss): raise RuntimeError("Nonfinite LR candidate")
+            loss.backward()
+            grad=nn.utils.clip_grad_norm_(model.parameters(),5,error_if_nonfinite=True)
+            opt.step()
+            grads.append(float(grad));losses.append(float(loss.detach()))
+            if step==a.steps or step%max(1,a.steps//3)==0:
+                q=validate(model)
+                curve.append(dict(step=step,**q["mean"]))
+                print(f"LR {rate:g}: {step}/{a.steps} held-out objective={q['mean']['objective']:.5f}, spatial={q['mean']['spatial']:.5f}",flush=True)
+        results[f"{rate:g}"]=dict(rate=rate,curve=curve,final=q,mean_train_loss=float(np.mean(losses)),
+                                  mean_grad_norm=float(np.mean(grads)),gradient_clip_fraction=float(np.mean(np.array(grads)>5)))
+        del model,opt
+    # Compare per-clip paired differences, not only a single averaged number.
+    report=dict(step=ck["step"],sample_rate=sr,checkpoint_hash=source_hash,updates_per_rate=a.steps,
+                batch=batch,baseline=initial,candidates=results,clips={})
+    atomic_json(out/"report.json",report)
+    print(f"Saved {out/'report.json'}; source checkpoint unchanged",flush=True)
 
 
 def refine_codec(a):
@@ -1253,7 +1342,7 @@ def main():
     q.add_argument("--steps",type=integer,default=100000)
     q.add_argument("--minutes",type=positive,default=180)
     q.add_argument("--every",type=integer,default=500)
-    q.add_argument("--lr",type=positive,default=3e-4)
+    q.add_argument("--lr",type=positive,help="Default 3e-4 for new runs; preserve saved LR on resume unless explicitly specified")
     q.add_argument("--beta",type=positive,default=1e-4)
     q.add_argument("--degraded",help="Optional paired lossy-codec degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)
@@ -1270,6 +1359,10 @@ def main():
     q.add_argument("--logdir",help="Override default run-specific TensorBoard directory")
     q.add_argument("--no-tensorboard",action="store_true")
     q.add_argument("--resume",action="store_true")
+    q = command("compare-codec-lr",compare_codec_lr)
+    q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
+    q.add_argument("--rates",type=positive,nargs="+",default=[1e-4,3e-5,1e-5]); q.add_argument("--steps",type=integer,default=300)
+    q.add_argument("--per-source",type=integer,default=2); q.add_argument("--seed",type=int,default=42)
     q = command("refine-codec",refine_codec)
     q.add_argument("cache"); q.add_argument("checkpoint"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,default=1.3); q.add_argument("--batch",type=integer,default=8)
