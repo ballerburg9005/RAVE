@@ -63,6 +63,7 @@ def kaiser_filter(wc, atten, N=None):
     atten: float
         Attenuation (dB, positive)
     """
+    wc = np.asarray(wc).item()
     N_, beta = kaiserord(atten, wc / np.pi)
     N_ = 2 * (N_ // 2) + 1
     N = N if N is not None else N_
