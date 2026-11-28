@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +47,25 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(a.shape,(16,DIM))
         self.assertTrue(torch.isfinite(a).all())
         torch.testing.assert_close(a,b)
+
+    def test_cli_train_and_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rows = []
+            for i in range(3):
+                name = f"{i}.npy"
+                np.save(root/name, np.random.default_rng(i).normal(size=(DIM,32)).astype(np.float16))
+                rows.append(dict(file=name,source=str(i),frames=32))
+            (root/"manifest.json").write_text(json.dumps(dict(codec="same-s",sample_rate=SR,hop=HOP,dim=DIM,entries=rows)))
+            ck = root/"test.pt"
+            cli = Path(__file__).resolve().parents[1]/"asmr.py"
+            cmd = [sys.executable,str(cli),"train",str(root),str(ck),
+                   "--device","cpu","--seconds","1","--width","32","--layers","1",
+                   "--batch","2","--minutes","1","--every","1"]
+            subprocess.run(cmd+["--steps","1"],check=True,timeout=60)
+            self.assertEqual(torch.load(ck,weights_only=True)["step"],1)
+            subprocess.run(cmd+["--steps","2","--resume"],check=True,timeout=60)
+            self.assertEqual(torch.load(ck,weights_only=True)["step"],2)
 
 
 if __name__ == "__main__":
