@@ -70,6 +70,8 @@ def codec_config(a,sr):
         if a.noise_coherence!="real":config["noise_coherence"]=a.noise_coherence
         profile=getattr(a,"loss_profile",None) or "physical"
         if profile!="legacy":config["loss_profile"]=profile
+        path=getattr(a,"signal_path",None) or "scaled"
+        if path!="legacy":config["signal_path"]=path
         return config
     return dict(sr=sr,width=a.width or 16,dim=a.dim or 32,depth=a.depth or 2)
 
@@ -80,6 +82,7 @@ def load_codec(path,device):
         raise ValueError("Expected a trained ASMR codec checkpoint")
     ae=build_codec(ck["config"]).to(device)
     ae.load_state_dict(ck["model"])
+    if isinstance(ae,HQCodec):ae.structure_only=ck.get("structure_only",False)
     geometry(ae.sr,ae.hop,ae.dim)
     return ae.eval()
 
@@ -142,7 +145,7 @@ def encode(ae, x):
 @torch.inference_mode()
 def decode(ae, z, offset=0):
     tensor=torch.as_tensor(z,dtype=torch.float32,device=next(ae.parameters()).device)[None]
-    x=ae.decode(tensor,offset=offset) if isinstance(ae,HQCodec) else ae.decode(tensor)
+    x=ae.decode(tensor,offset=offset,noise=not getattr(ae,"structure_only",False)) if isinstance(ae,HQCodec) else ae.decode(tensor)
     if x.ndim != 3 or x.shape[:2] != (1, 2) or not torch.isfinite(x).all():
         raise RuntimeError(f"Invalid decoder output {tuple(x.shape)}")
     return x[0].float().cpu().numpy().T
@@ -356,8 +359,8 @@ def doctor(a):
         if isinstance(ae,HQCodec):data,_=augment_stereo(data,data)
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
-            y,kl=ae(data)
-        loss=lossfn(data,y)+beta*kl
+            y,kl=ae(data,structure_only=a.structure_only) if isinstance(ae,HQCodec) else ae(data)
+        loss=lossfn(data,y)+(0. if a.structure_only else beta)*kl
         if y.shape!=data.shape or not torch.isfinite(loss): raise RuntimeError("Codec shape/finite check failed")
         loss.backward()
         nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
@@ -643,7 +646,7 @@ def hq_validation_cohort(ae,lossfn,spatialfn,clips,weight):
     result=[]
     for audio,meta in clips:
         x=torch.from_numpy(audio[None]).to(next(ae.parameters()).device)
-        y=ae.decode(ae.encode(x))
+        y=ae.decode(ae.encode(x),noise=not getattr(ae,"structure_only",False))
         recon=float(lossfn(x,y))
         sp,terms=spatialfn(lossfn.crop(x),lossfn.crop(y))
         result.append(dict(reconstruction=recon,spatial=float(sp),objective=recon+weight*float(sp),
@@ -659,8 +662,12 @@ def train_codec(a):
     torch.set_float32_matmul_precision("high")
     m,fingerprint=manifest(a.cache,"pcm-v1")
     resume_ck=torch.load(a.checkpoint,map_location="cpu",weights_only=True) if a.resume else None
-    if resume_ck is not None and a.loss_profile is None:
-        a.loss_profile=resume_ck["config"].get("loss_profile","legacy")
+    if resume_ck is not None:
+        if a.loss_profile is None:a.loss_profile=resume_ck["config"].get("loss_profile","legacy")
+        if a.signal_path is None:a.signal_path=resume_ck["config"].get("signal_path","legacy")
+    if a.init_from and a.signal_path is None:
+        source_config=torch.load(a.init_from,map_location="cpu",weights_only=True)["config"]
+        a.signal_path=source_config.get("signal_path","legacy")
     config=codec_config(a,m["sample_rate"])
     ae=build_codec(config).to(a.device)
     geometry(ae.sr,ae.hop,ae.dim)
@@ -676,6 +683,8 @@ def train_codec(a):
     train_set=Windows(a.cache,tr,n,a.seed+1)
     val_set=Windows(a.cache,va,n,a.seed+2)
     hq=isinstance(ae,HQCodec)
+    if a.structure_only and not hq:raise ValueError("--structure-only requires HQ")
+    if hq:ae.structure_only=a.structure_only
     cohort=choose_clips(a.cache,va,n,len(holdout)*2,a.seed+991) if hq else []
     best_path=Path(a.checkpoint).with_name(Path(a.checkpoint).stem+".best.pt")
     best_info=best_path.with_suffix(".json")
@@ -712,6 +721,7 @@ def train_codec(a):
         if ck.get("stage")=="refinement": raise ValueError("Use refine-codec --resume for a refinement checkpoint")
         if (ck["config"],ck["cache"],ck["seed"],ck["crop"],ck["batch"],ck["beta"],ck.get("degradation_hash"),ck.get("degrade_prob",.35))!=(config,fingerprint,a.seed,n,a.batch,a.beta,degradation_hash,a.degrade_prob):
             raise ValueError("Resume requires identical model/cache/crop/batch/seed/beta")
+        if ck.get("structure_only",False)!=a.structure_only:raise ValueError("Use --init-from to change structure-only stage")
         if ck.get("spatial_weight",0.)!=a.spatial_weight: raise ValueError("Use same --spatial-weight to resume; fork with --init-from to change objective")
         parent_hash=ck.get("parent_hash");init_step=ck.get("init_step",0)
         ae.load_state_dict(ck["model"]);opt.load_state_dict(ck["optimizer"]);step=ck["step"]
@@ -728,7 +738,7 @@ def train_codec(a):
     print(f"Effective learning rate: {opt.param_groups[0]['lr']:.6g}",flush=True)
     def checkpoint():
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",config=config,cache=fingerprint,seed=a.seed,
-            crop=n,batch=a.batch,beta=a.beta,lr_schedule=schedule,spatial_weight=a.spatial_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
+            crop=n,batch=a.batch,beta=a.beta,structure_only=a.structure_only,lr_schedule=schedule,spatial_weight=a.spatial_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     print(f"Codec: {config}; hop={HOP}; crop={n/SR:.3f}s; parameters={sum(p.numel() for p in ae.parameters()):,}; files={len({r['source'] for r in tr})}/{len({r['source'] for r in va})}",flush=True)
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
@@ -749,11 +759,11 @@ def train_codec(a):
         for group in opt.param_groups:group["lr"]=scheduled_lr(schedule,step)
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
-            y,kl=ae(inp)
+            y,kl=ae(inp,structure_only=a.structure_only) if hq else ae(inp)
         recon=lossfn(x,y)
         spatial_x,spatial_y=(lossfn.crop(x),lossfn.crop(y)) if isinstance(ae,HQCodec) else (x,y)
         spatial,spatial_terms=spatialfn(spatial_x,spatial_y) if a.spatial_weight else (recon.new_zeros(()),{})
-        loss=recon+a.spatial_weight*spatial+a.beta*min(1,(step+init_step+1)/warmup)*kl
+        loss=recon+a.spatial_weight*spatial+(0. if a.structure_only else a.beta*min(1,(step+init_step+1)/warmup))*kl
         if not torch.isfinite(loss): raise RuntimeError("Nonfinite loss")
         loss.backward()
         grad=nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
@@ -771,7 +781,7 @@ def train_codec(a):
             ae.eval()
             with torch.no_grad():
                 mu,logvar=ae.distribution(fixed)
-                y=ae.decode(mu)
+                y=ae.decode(mu,noise=not a.structure_only) if hq else ae.decode(mu)
                 val=lossfn(fixed,y).item()
                 posterior_std=float(torch.exp(.5*logvar).mean())
                 latent_std=float(mu.std(dim=-1,unbiased=False).mean())
@@ -815,6 +825,7 @@ def compare_codec_lr(a):
     if file_hash(a.codec)!=source_hash: raise ValueError("Checkpoint changed while loading")
     if ck.get("kind")!="rave-offline-v1" or ck.get("stage")=="refinement" or ck["step"]<1:
         raise ValueError("Expected a trained base codec with AdamW state")
+    if ck.get("structure_only"):raise ValueError("LR sweep does not yet support deterministic bootstrap")
     if ck.get("degradation_hash") is not None:
         raise ValueError("Learning-rate experiment currently supports clean-input training checkpoints only")
     m,fingerprint=manifest(a.cache,"pcm-v1")
@@ -906,6 +917,7 @@ def refine_codec(a):
     source=torch.load(a.codec,map_location="cpu",weights_only=True)
     if file_hash(a.codec)!=source_hash: raise ValueError("Source codec changed; use a stable checkpoint")
     m,fingerprint=manifest(a.cache,"pcm-v1")
+    if source.get("structure_only"):raise ValueError("Finish stochastic/regularized codec training before adversarial refinement")
     if fingerprint!=source["cache"]: raise ValueError("Use the original PCM cache")
     hq=isinstance(ae,HQCodec)
     n=frames(a.seconds if a.seconds is not None else (4. if hq else 1.3))*HOP
@@ -987,6 +999,7 @@ def prepare(a):
     m,fingerprint=manifest(a.input,"pcm-v1")
     ck=torch.load(a.codec,map_location="cpu",weights_only=True)
     if file_hash(a.codec)!=codec_hash: raise ValueError("Codec changed while loading; finish training or copy a stable checkpoint")
+    if ck.get("structure_only"):raise ValueError("Train the stochastic/regularized stage before preparing generative latents")
     if ck["cache"]!=fingerprint: raise ValueError("Codec must be trained on this PCM cache to preserve held-out split")
     if m["sample_rate"]!=SR: raise ValueError("PCM rate does not match codec")
     out=Path(a.cache)
@@ -1534,6 +1547,7 @@ def main():
     q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
     q.add_argument("--loss-profile",choices=["legacy","physical"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
+    q.add_argument("--signal-path",choices=["legacy","scaled"],help="Fresh HQ uses scaled residual signal path; old checkpoints retain theirs")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
@@ -1548,6 +1562,7 @@ def main():
     q.add_argument("--steps",type=integer,default=10)
     q.add_argument("--cache",help="Also benchmark actual PCM batches")
     q.add_argument("--phase2",action="store_true",help="Benchmark adversarial refinement as well")
+    q.add_argument("--structure-only",action="store_true",help="Benchmark deterministic HQ bootstrap")
     q = command("reconstruct",reconstruct)
     q.add_argument("input"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,default=30)
@@ -1580,7 +1595,7 @@ def main():
     q.add_argument("--batch",type=integer,default=8)
     q.add_argument("--steps",type=integer,help="Optional absolute update limit; default: train until stopped")
     q.add_argument("--minutes",type=positive,help="Optional wall-time limit; default: none")
-    q.add_argument("--every",type=integer,default=500)
+    q.add_argument("--every",type=integer,default=5000)
     q.add_argument("--lr",type=positive,help="Base rate: HQ 1e-4, legacy 3e-4; preserve schedule on resume unless changed")
     q.add_argument("--lr-warmup-steps",type=int,help="HQ default 500, legacy 0")
     q.add_argument("--lr-decay-steps",type=int,help="Optional cosine-decay length in updates; default 0 (constant after warmup)")
@@ -1591,6 +1606,7 @@ def main():
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--spatial-weight",type=float,default=0.,help="Optional extra local binaural loss; use --init-from for an A/B fork")
     q.add_argument("--init-from",help="Start new codec run from matching existing weights with fresh optimizer")
+    q.add_argument("--structure-only",action="store_true",help="HQ deterministic representation bootstrap: bypass posterior and decoder noise, no KL; later fork with --init-from")
     q.add_argument("--audio-clips",type=integer,help="Override fixed preview count")
     q.add_argument("--rotating-clips",type=integer,help="Override rotating preview count")
     q.add_argument("--audio-seconds",type=positive,help="Override preview duration; default panel is 3, 6, 12 seconds")

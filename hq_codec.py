@@ -15,12 +15,26 @@ RATIOS={12000:[4,2,2,2],24000:[4,4,2,2],48000:[4,4,4,2]}
 def conv(a,b,k,**kw):
     return weight_norm(nn.Conv1d(a,b,k,**kw))
 
+
+def initialize_signal_path(module):
+    # Initialize the underlying weight-normalization direction AND magnitude.
+    # Default Conv1d initialization attenuates signals through this deep stack.
+    for layer in module.modules():
+        if isinstance(layer,(nn.Conv1d,nn.ConvTranspose1d)) and hasattr(layer,"parametrizations"):
+            p=layer.parametrizations.weight
+            with torch.no_grad():
+                nn.init.kaiming_normal_(p.original1,a=.2,mode="fan_in",nonlinearity="leaky_relu")
+                dims=tuple(range(1,p.original1.ndim))
+                p.original0.copy_(p.original1.square().sum(dims,keepdim=True).sqrt())
+                if layer.bias is not None:layer.bias.zero_()
+
 class DilatedResidual(nn.Module):
-    def __init__(self,c,d):
+    def __init__(self,c,d,scale=1.):
         super().__init__()
+        self.scale=scale
         self.net=nn.Sequential(nn.LeakyReLU(.2),conv(c,c,3,padding=d,dilation=d,bias=False),
                                nn.LeakyReLU(.2),conv(c,c,1,bias=False))
-    def forward(self,x):return x+self.net(x)
+    def forward(self,x):return x+self.scale*self.net(x)
 
 class Upsample(nn.Module):
     def __init__(self,c,d,r,mode):
@@ -92,17 +106,24 @@ class StereoFilteredNoise(nn.Module):
             return y.reshape(b,2*self.bands,t+2*self.h)[...,self.h:self.h+t]
 
 class HQDecoder(nn.Module):
-    def __init__(self,width,dim,ratios,dilations,sr,upsample,noise_coherence):
+    def __init__(self,width,dim,ratios,dilations,sr,upsample,noise_coherence,signal_path):
         super().__init__()
         c=width*2**len(ratios)
         net=[conv(dim,c,3,padding=1)]
         for r,ds in zip(reversed(ratios),reversed(dilations)):
             net.extend([nn.LeakyReLU(.2),Upsample(c,c//2,r,upsample)])
             c//=2
-            net.extend(DilatedResidual(c,d) for d in ds)
+            net.extend(DilatedResidual(c,d,.2 if signal_path=="scaled" else 1.) for d in ds)
         self.net=nn.Sequential(*net,nn.LeakyReLU(.2))
         self.wave=conv(c,64,7,padding=3)
         self.noise=StereoFilteredNoise(c,sr,coherence=noise_coherence)
+        self.signal_path=signal_path
+        if signal_path=="scaled":
+            initialize_signal_path(self.net)
+            # A small initial output avoids large noise/constant predictions.
+            with torch.no_grad():
+                self.wave.parametrizations.weight.original0.mul_(.1)
+                self.wave.bias.zero_()
     def forward(self,z,offset=0,noise=True):
         h=self.net(z)
         wave,amp=self.wave(h).float().chunk(2,1)
@@ -110,9 +131,11 @@ class HQDecoder(nn.Module):
         return torch.tanh(clean+(self.noise(h,offset) if noise else 0.))
 
 class HQCodec(nn.Module):
-    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy"):
+    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy",signal_path="legacy"):
         super().__init__()
         if loss_profile not in ("legacy","physical"):raise ValueError("Unknown loss profile")
+        if signal_path not in ("legacy","scaled"):raise ValueError("Unknown signal path")
+        self.signal_path=signal_path
         self.loss_profile=loss_profile
         if sr not in RATIOS or depth not in (1,2,3) or upsample not in ("resize","transpose"):
             raise ValueError("Unsupported HQ configuration")
@@ -121,20 +144,26 @@ class HQCodec(nn.Module):
         self.config=dict(sr=sr,width=width,dim=dim,depth=depth,architecture=architecture,upsample=upsample)
         if noise_coherence!="real":self.config["noise_coherence"]=noise_coherence
         if loss_profile!="legacy":self.config["loss_profile"]=loss_profile
+        if signal_path!="legacy":self.config["signal_path"]=signal_path
         self.pqmf=PQMF()
         ds=[1,3,9][:depth]
         dilation=[ds,ds,ds,ds[:2]]
         c=width;enc=[conv(32,c,7,padding=3,bias=False)]
         stride=1;radius=3
         for r,d in zip(self.ratios,dilation):
-            enc.extend(DilatedResidual(c,j) for j in d)
+            enc.extend(DilatedResidual(c,j,.2 if signal_path=="scaled" else 1.) for j in d)
             enc.extend([nn.LeakyReLU(.2),conv(c,c*2,2*r,stride=r,padding=r//2,bias=False)])
             radius+=(sum(d)+r)*stride;stride*=r;c*=2
         head=nn.Conv1d(c,2*dim,3,padding=1)
         with torch.no_grad():head.bias[dim:].fill_(-5.)
         enc.extend([nn.LeakyReLU(.2),weight_norm(head)])
         self.encoder=nn.Sequential(*enc)
-        self.decoder=HQDecoder(width,dim,self.ratios,dilation,sr,upsample,noise_coherence)
+        self.decoder=HQDecoder(width,dim,self.ratios,dilation,sr,upsample,noise_coherence,signal_path)
+        if signal_path=="scaled":
+            initialize_signal_path(self.encoder)
+            with torch.no_grad():
+                head.parametrizations.weight.original0.mul_(.25)
+                head.bias[dim:].fill_(-8.)
         # Conservative per-side receptive field estimate, including PQMF
         # filter support and noise conditioning. Used for valid-signal crop.
         radius+=stride
@@ -142,16 +171,18 @@ class HQCodec(nn.Module):
         self.valid_margin=2*self.context_frames*self.hop
     def distribution(self,x):
         if x.ndim!=3 or x.shape[1]!=2 or x.shape[-1]%self.hop:raise ValueError("Expected aligned stereo input")
-        mean,logvar=self.encoder(self.pqmf(x)).float().chunk(2,1)
+        sub=self.pqmf(x)
+        if self.signal_path=="scaled":sub=sub*32.
+        mean,logvar=self.encoder(sub).float().chunk(2,1)
         return mean,logvar.clamp(-10,4)
     def encode(self,x):return self.distribution(x)[0]
     def decode(self,z,offset=0,noise=True):
         return self.pqmf.inverse(self.decoder(z,offset*self.hop//16,noise))
-    def forward(self,x):
+    def forward(self,x,structure_only=False):
         mean,logvar=self.distribution(x)
-        z=mean+torch.randn_like(mean)*torch.exp(.5*logvar) if self.training else mean
+        z=mean+torch.randn_like(mean)*torch.exp(.5*logvar) if self.training and not structure_only else mean
         kl=.5*(mean.square()+logvar.exp()-logvar-1).mean()
-        return self.decode(z),kl
+        return self.decode(z,noise=not structure_only),kl
 
 class HQAudioLoss(nn.Module):
     """Per-example, per-channel and per-band normalized waveform objective.

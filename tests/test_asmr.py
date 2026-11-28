@@ -209,6 +209,27 @@ class Tests(unittest.TestCase):
         self.assertEqual(z["valid_center_samples"],q["valid_center_samples"])
         self.assertLessEqual(z["best_objective"],z["initial_objective"])
 
+    def test_hq_scaled_signal_path(self):
+        from hq_codec import HQCodec,HQAudioLoss
+        torch.manual_seed(81)
+        m=HQCodec(width=8,dim=16,depth=3,noise_coherence="complex",signal_path="scaled",loss_profile="physical")
+        n=2*m.valid_margin+8*m.hop
+        x=torch.randn(2,2,n)*.02
+        with torch.no_grad():
+            z=m.encode(x)
+            self.assertGreater(float(z.std(-1).mean()),.001)
+            self.assertGreater(float((z[0]-z[1]).square().mean().sqrt()),.001)
+        y,kl=m(x,structure_only=True)
+        loss=HQAudioLoss(m)(x,y)
+        loss.backward()
+        grad=sum(float(p.grad.square().sum()) for p in m.encoder.parameters() if p.grad is not None)**.5
+        self.assertGreater(grad,1e-4)
+        self.assertTrue(all(p.grad is None for p in m.decoder.noise.parameters()))
+        self.assertTrue(torch.isfinite(loss))
+        with torch.no_grad():
+            a,_=m(x,structure_only=True);b,_=m(x,structure_only=True)
+            self.assertTrue(torch.equal(a,b))
+
     def test_hq_noise_overlap(self):
         from hq_codec import StereoFilteredNoise
         m=StereoFilteredNoise(4,12000,coherence="complex").eval()
