@@ -1,0 +1,161 @@
+"""Interventional codec audit: isolate learned encoder, decoder and signal path.
+No trained external models; no subjective quality claims. All reports numerical.
+"""
+import math
+import numpy as np
+import torch
+from scipy import signal
+from codec import AudioLoss, SpatialLoss
+from acoustic_diagnostics import diagnose_pair, db
+
+def power(x): return float(np.mean(np.asarray(x,np.float64)**2))
+def error_db(x,y): return float(db(power(x-y))-db(power(x)))
+def stereo_np(x): return x[0].detach().float().cpu().numpy().T
+
+def fingerprint(x,y,sr,hop):
+    """Structured evidence: filterbank transfer, coherent vs incoherent error,
+    temporal modulation, and grid-aligned residual energy. No waveform upload."""
+    x=np.asarray(x,np.float64);y=np.asarray(y,np.float64)
+    edges=sorted(set(min(sr/2,v) for v in (0,125,250,500,1000,2000,3000,4000,5000,6000,8000,12000,16000,20000,24000)))
+    out={}
+    for lo,hi in zip(edges[:-1],edges[1:]):
+        if hi<=lo: continue
+        if lo==0: sos=signal.butter(3,hi,fs=sr,btype="lowpass",output="sos") if hi<sr/2 else None
+        elif hi==sr/2: sos=signal.butter(3,lo,fs=sr,btype="highpass",output="sos")
+        else: sos=signal.butter(3,[lo,hi],fs=sr,btype="bandpass",output="sos")
+        a=signal.sosfilt(sos,x,axis=0) if sos is not None else x
+        b=signal.sosfilt(sos,y,axis=0) if sos is not None else y
+        # Drop filter startup, except in very short tests.
+        trim=min(len(a)//8,round(sr*.05));a=a[trim:];b=b[trim:]
+        pa=np.mean(a*a,axis=0);pb=np.mean(b*b,axis=0)
+        cross=np.mean(a*b,axis=0)
+        gain=cross/np.maximum(pa,1e-12)
+        orth=b-a*gain
+        # Least-squares projection: distinguish lost coherent structure from
+        # newly introduced or phase-shifted structure, not proof of noise.
+        n=max(1,round(sr*.02));m=len(a)//n
+        modulation={}
+        if m>=8:
+            aa=np.mean(a[:m*n].reshape(m,n,2)**2,axis=(1,2))
+            bb=np.mean(b[:m*n].reshape(m,n,2)**2,axis=(1,2))
+            ea=db(aa+1e-10);eb=db(bb+1e-10)
+            for low,high in ((.5,2),(2,8),(8,20)):
+                f,p=signal.periodogram(ea,fs=sr/n);_,q=signal.periodogram(eb,fs=sr/n)
+                mask=(f>=low)&(f<high)
+                if mask.any(): modulation[f"{low:g}-{high:g}Hz"]=float(db(q[mask].sum())-db(p[mask].sum()))
+        out[f"{lo:g}-{hi:g}Hz"]=dict(reference_dbfs=db(pa).tolist(),output_dbfs=db(pb).tolist(),
+            energy_gain_db=(db(pb)-db(pa)).tolist(),coherent_gain=gain.tolist(),
+            orthogonal_output_fraction=(np.mean(orth**2,axis=0)/np.maximum(pb,1e-12)).tolist(),
+            signed_correlation=(cross/np.sqrt(np.maximum(pa*pb,1e-24))).tolist(),
+            modulation_gain_db=modulation)
+    # Waveform residual locked to architectural strides, normalized against
+    # cyclic energy of the source. Distinct from ordinary spectral flatness.
+    grid={}
+    for period in sorted(set([16,32,64,128,256,hop])):
+        if len(x)<period*8: continue
+        def phase_profile(v):
+            k=len(v)//period
+            d=np.diff(v,axis=0,prepend=v[:1])[:k*period]
+            return np.mean(d.reshape(k,period,2)**2,axis=0)
+        a,b=phase_profile(x),phase_profile(y)
+        def strength(v):return float(np.mean(np.var(v,axis=0)/np.maximum(np.mean(v,axis=0)**2,1e-24)))
+        aa,bb=strength(a),strength(b)
+        grid[str(period)]=dict(source=aa,output=bb,excess_db=float(db(bb+1e-10)-db(aa+1e-10)))
+    return dict(bands=out,stride_periods_samples=grid)
+
+def measure(x,y,sr,hop):
+    summary=diagnose_pair(x,y,sr,hop)["summary"]
+    return dict(relative_error_db=error_db(x,y),**summary)
+
+@torch.no_grad()
+def quick_probe(ae,x):
+    """Real held-out clip interventions; deterministic, no training RNG use."""
+    sr,hop=ae.sr,ae.hop
+    x=x.detach().float()
+    mu,logvar=ae.distribution(x)
+    rec=ae.decode(mu)
+    src=stereo_np(x);base=stereo_np(rec)
+    rng=torch.Generator(device=x.device).manual_seed(917)
+    eps=torch.randn(mu.shape,device=x.device,generator=rng)
+    sampled=ae.decode(mu+eps*torch.exp(.5*logvar))
+    zero=ae.decode(torch.zeros_like(mu))
+    swapped=ae.decode(ae.encode(x.flip(1))).flip(1)
+    quieter=ae.decode(ae.encode(x*.25))*4
+    # Re-encode after fractional-hop shift; ignore both shifted boundaries.
+    k=hop//2
+    shifted=torch.zeros_like(x);shifted[...,k:]=x[...,:-k]
+    shifted=ae.decode(ae.encode(shifted))
+    crop=min(hop*8,(x.shape[-1]-k)//4)
+    a=base[crop:len(base)-k-crop]
+    b=stereo_np(shifted)[k+crop:len(base)-crop]
+    pq=ae.pqmf.inverse(ae.pqmf(x))
+    q=stereo_np(pq)
+    return dict(latent=dict(mean_rms=float(mu.square().mean().sqrt()),posterior_std_mean=float(torch.exp(.5*logvar).mean()),
+        posterior_std_per_dim=torch.exp(.5*logvar).mean((0,2)).cpu().tolist(),
+        temporal_std_per_dim=mu.std(dim=-1,unbiased=False).mean(0).cpu().tolist()),
+        original=measure(src,base,sr,hop),posterior_sample=measure(src,stereo_np(sampled),sr,hop),
+        zero_latent_dbfs=float(db(power(stereo_np(zero)))),
+        pqmf_roundtrip_error_db=error_db(src,q),
+        swap_equivariance_error_db=error_db(base,stereo_np(swapped)),
+        quarter_gain_equivariance_error_db=error_db(base,stereo_np(quieter)),
+        fractional_hop_equivariance_error_db=error_db(a,b) if len(a) else None,
+        frequency_fingerprint=fingerprint(src,base,sr,hop))
+
+def latent_oracle(ae,x,steps=60):
+    """Optimize only an individual latent with frozen model parameters.
+    Best unregularized reconstruction is an optimistic local bound, not
+    a valid prior sample. No model update, no persistent latent modifications."""
+    x=x.detach().float()
+    lossfn=AudioLoss(ae.sr).to(x.device)
+    spatial=SpatialLoss(ae.sr).to(x.device)
+    def objective(y):
+        sp,_=spatial(x,y)
+        return lossfn(x,y)+.25*sp
+    with torch.no_grad():
+        mu=ae.encode(x);initial=ae.decode(mu)
+        first=float(objective(initial))
+    z=mu.detach().clone().requires_grad_(True)
+    opt=torch.optim.Adam([z],lr=.03)
+    best=first;best_z=mu.clone();history=[first]
+    for i in range(steps):
+        opt.zero_grad(set_to_none=True)
+        value=objective(ae.decode(z))
+        if not torch.isfinite(value): break
+        grad,=torch.autograd.grad(value,z)
+        if not torch.isfinite(grad).all():break
+        z.grad=grad
+        opt.step()
+        with torch.no_grad():
+            val=float(objective(ae.decode(z)))
+            if math.isfinite(val) and val<best:best=val;best_z=z.detach().clone()
+        if (i+1)%10==0 or i+1==steps:history.append(best)
+    with torch.no_grad():
+        final=ae.decode(best_z)
+    src=stereo_np(x);a=stereo_np(initial);b=stereo_np(final)
+    return dict(initial_objective=first,best_objective=best,relative_improvement=(first-best)/max(first,1e-12),
+        best_objective_history=history,latent_delta_rms=float((best_z-mu).square().mean().sqrt()),
+        initial=measure(src,a,ae.sr,ae.hop),optimized=measure(src,b,ae.sr,ae.hop),
+        initial_fingerprint=fingerprint(src,a,ae.sr,ae.hop),optimized_fingerprint=fingerprint(src,b,ae.sr,ae.hop))
+
+@torch.no_grad()
+def synthetic_suite(ae):
+    """Known band-limited noise, amplitude and stereo relations. OOD stress
+    probes, not performance estimates for the real ASMR distribution."""
+    sr,hop=ae.sr,ae.hop
+    n=math.ceil(2*sr/hop)*hop
+    rng=np.random.default_rng(7182);t=np.arange(n)/sr
+    noise=rng.normal(size=n);out={}
+    device=next(ae.parameters()).device
+    for lo,hi in ((100,500),(1000,2000),(3000,5000)):
+        if hi>=sr/2:continue
+        v=signal.sosfilt(signal.butter(4,[lo,hi],fs=sr,btype="bandpass",output="sos"),noise)
+        v=v/max(np.sqrt(np.mean(v*v)),1e-12)*.025
+        env=.15+.85*(.5+.5*np.sin(2*np.pi*2*t))
+        v=v*env
+        delay=max(1,round(sr*.0004))
+        stereo=np.stack([v,np.r_[np.zeros(delay),v[:-delay]]*.5],axis=0).astype(np.float32)
+        x=torch.from_numpy(stereo[None]).to(device)
+        y=ae.decode(ae.encode(x))
+        a=stereo.T;b=stereo_np(y)
+        out[f"noise_{lo}_{hi}Hz"]=dict(metrics=measure(a,b,sr,hop),fingerprint=fingerprint(a,b,sr,hop))
+    return out

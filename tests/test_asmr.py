@@ -27,7 +27,7 @@ class Tests(unittest.TestCase):
             for i,duration in enumerate((3,6,12)):
                 audio=np.full((2,asmr.frames(duration)*512),.01*(i+1),np.float32)
                 clips.append(("anchors" if i==0 else "rotating",duration,audio,dict(source=str(i))))
-            a=SimpleNamespace(seed=42)
+            a=SimpleNamespace(seed=42,audit_previews=False)
             class Recorder:
                 def __init__(self): self.tracks={}
                 def audio(self,tag,x,sr,step): self.tracks[tag]=x
@@ -45,6 +45,24 @@ class Tests(unittest.TestCase):
             self.assertEqual(set(m.tracks),{"audio/reference","audio/reconstruction"})
             info=json.loads((out/"preview-latest.json").read_text())
             self.assertEqual([v["combined_start_seconds"] for v in info["clips"]],[0,3.25,9.5])
+
+    def test_interventional_audit(self):
+        from codec_audit import quick_probe, latent_oracle, fingerprint
+        torch.manual_seed(13)
+        m=Codec(width=4,dim=8,depth=1).eval()
+        x=torch.randn(1,2,4096)*.03
+        before={k:v.clone() for k,v in m.state_dict().items()}
+        rng=torch.get_rng_state().clone()
+        q=quick_probe(m,x)
+        self.assertTrue(np.isfinite(q["pqmf_roundtrip_error_db"]))
+        self.assertTrue(torch.equal(rng,torch.get_rng_state()))
+        z=latent_oracle(m,x,2)
+        self.assertLessEqual(z["best_objective"],z["initial_objective"])
+        self.assertTrue(all(torch.equal(v,m.state_dict()[k]) for k,v in before.items()))
+        self.assertTrue(all(p.grad is None for p in m.parameters()))
+        a=x[0].T.numpy()
+        b=fingerprint(a,a,12000,512)
+        self.assertLess(abs(b["bands"]["1000-2000Hz"]["energy_gain_db"][0]),1e-6)
 
     def test_preview_schedule(self):
         from types import SimpleNamespace
@@ -313,6 +331,8 @@ class Tests(unittest.TestCase):
             run("prepare",pcm,lat,"--codec",c,"--min-seconds",1,"--resume","--device","cpu")
             run("inspect-latents",lat,root/"latent-report.json")
             run("evaluate",pcm,root/"eval","--codec",c,"--seconds",1,"--clips",1,"--device","cpu")
+            run("audit-codec",pcm,root/"audit","--codec",c,"--seconds",.35,"--clips",1,"--oracle-steps",2,"--device","cpu")
+            self.assertIn("oracle",json.loads((root/"audit"/"report.json").read_text())["clips"]["clip_01"])
             run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",2,"--steps",1,"--codec",c,"--preview-steps",2,"--device","cpu")
             self.assertTrue((root/"prior-samples"/"step-1.wav").exists())
             run("train",lat,p,"--width",32,"--layers",1,"--seconds",1,"--batch",2,"--steps",2,"--resume","--device","cpu")

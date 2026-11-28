@@ -25,6 +25,7 @@ from listener import listen
 from prior_utils import EMA, flow_times, validate_flow, temporal_features
 from previews import choose_clips
 from acoustic_diagnostics import diagnose_pair
+from codec_audit import quick_probe, latent_oracle, synthetic_suite
 from refinement import MultiScaleCritic, refine_update
 import torch.nn.functional as F
 
@@ -419,6 +420,16 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         for key in ("envelope_correlation","coherence_error","fine_structure_correlation","excess_grid_modulation_db"):
             monitor.scalars(step,**{prefix+"/"+key:float(np.mean([q["diagnostics"]["summary"][key] for q in group]))})
     if panel:
+        # Probe one real anchor at full codec geometry, not padded playback.
+        # Use a short crop to keep checkpoint overhead bounded.
+        if getattr(a,"audit_previews",True):
+            clip=refs[0].T
+            count=min(clip.shape[-1]//HOP,max(1,frames(1.3))) * HOP
+            if count>=HOP*4:
+                probe=torch.as_tensor(np.array(clip[:,:count],copy=True),device=next(ae.parameters()).device)[None]
+                evidence=quick_probe(ae,probe)
+                atomic_json(out/"audit-latest.json",dict(step=step,sample_rate=SR,hop=HOP,probe=evidence))
+                monitor.scalars(step,**{"audit/"+k:v for k,v in evidence.items() if isinstance(v,(float,int))})
         reference=np.concatenate(refs,axis=0)
         reconstruction=np.concatenate(recs,axis=0)
         old=out/"reference.wav"
@@ -988,6 +999,30 @@ def generate(a):
         latent_file=p.with_suffix(".latents.npy").name))
 
 
+def audit_codec(a):
+    ae=load_codec(a.codec,a.device)
+    m,fingerprint=manifest(a.cache,"pcm-v1")
+    ck=torch.load(a.codec,map_location="cpu",weights_only=True)
+    if ck["cache"]!=fingerprint: raise ValueError("Audit requires original PCM cache")
+    n=frames(a.seconds)*HOP
+    _,va=split_entries(m["entries"],n,a.seed,set(ck["holdout"]))
+    clips=choose_clips(a.cache,va,n,a.clips,a.seed+101)
+    out=Path(a.output);out.mkdir(parents=True,exist_ok=True)
+    evidence={}
+    # Standalone audit never writes a checkpoint or touches the training RNG.
+    ae.requires_grad_(False)
+    for i,(audio,meta) in enumerate(clips):
+        x=torch.from_numpy(audio[None]).to(a.device)
+        q=quick_probe(ae,x)
+        if a.oracle_steps:
+            q["oracle"]=latent_oracle(ae,x,a.oracle_steps)
+        evidence[f"clip_{i+1:02d}"]=q
+        print(f"Audit clip {i+1}/{len(clips)}: reconstruction {q['original']['relative_error_db']:.2f} dB error; PQMF {q['pqmf_roundtrip_error_db']:.2f} dB; oracle gain {q.get('oracle',{}).get('relative_improvement',0):.3f}",flush=True)
+    report=dict(sample_rate=SR,hop=HOP,dim=DIM,step=ck["step"],clips=evidence,synthetic=synthetic_suite(ae))
+    atomic_json(out/"report.json",report)
+    print(f"Saved {out/'report.json'}",flush=True)
+
+
 def evaluate(a):
     ae=load_codec(a.codec,a.device)
     m,fingerprint=manifest(a.cache,"pcm-v1")
@@ -1163,6 +1198,7 @@ def main():
     q.add_argument("--audio-clips",type=integer,help="Override fixed preview count")
     q.add_argument("--rotating-clips",type=integer,help="Override rotating preview count")
     q.add_argument("--audio-seconds",type=positive,help="Override preview duration; default panel is 3, 6, 12 seconds")
+    q.add_argument("--no-audit-previews",dest="audit_previews",action="store_false")
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
     q.add_argument("--log-every",type=integer,default=20,help="TensorBoard training scalar interval in optimizer updates")
@@ -1177,8 +1213,13 @@ def main():
     q.add_argument("--minutes",type=positive,default=30); q.add_argument("--steps",type=integer,default=100000)
     q.add_argument("--every",type=integer,default=500); q.add_argument("--seed",type=int,default=42)
     q.add_argument("--audio-clips",type=integer); q.add_argument("--rotating-clips",type=integer); q.add_argument("--audio-seconds",type=positive)
+    q.add_argument("--no-audit-previews",dest="audit_previews",action="store_false")
     q.add_argument("--progress-every",type=positive,default=10); q.add_argument("--log-every",type=integer,default=20)
     q.add_argument("--logdir"); q.add_argument("--no-tensorboard",action="store_true"); q.add_argument("--resume",action="store_true")
+    q = command("audit-codec",audit_codec)
+    q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
+    q.add_argument("--seconds",type=positive,default=1.3); q.add_argument("--clips",type=integer,default=3)
+    q.add_argument("--oracle-steps",type=int,default=60); q.add_argument("--seed",type=int,default=42)
     q = command("evaluate",evaluate)
     q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,default=15); q.add_argument("--clips",type=integer,default=6); q.add_argument("--seed",type=int,default=42)
@@ -1230,6 +1271,7 @@ def main():
     q.add_argument("audio"); q.add_argument("time",type=float)
     q.add_argument("--score",type=int,choices=[-1,0,1,2,3],default=1)
     a = p.parse_args()
+    if a.command=="audit-codec" and a.oracle_steps<0: p.error("--oracle-steps must be nonnegative")
     if a.command=="refine-codec" and a.warmup<0: p.error("--warmup must be nonnegative")
     if a.command=="degrade" and "mp3" in a.codecs and any(b<32 or b>320 for b in a.bitrates): p.error("MP3 test bitrates must be 32–320 kbps")
     if a.command=="train-codec" and (not math.isfinite(a.spatial_weight) or a.spatial_weight<0): p.error("--spatial-weight must be finite and nonnegative")

@@ -165,3 +165,10 @@ At each codec/refinement checkpoint: one fixed 3-second anchor and two freshly s
 ## Combined audio comparison (current)
 
 Each checkpoint joins the 3s, 6s and 12s previews into one stereo reference and one reconstruction (21.5 seconds including two 250 ms silent separators). TensorBoard Audio uses just audio/reference and audio/reconstruction for new checkpoints. Match the same step in both. The latest reference.wav is a convenience copy; step-N.reference.wav is the immutable matching reference for step-N.wav, because longer clips rotate. Individual files and acoustic diagnostics remain available. Both TensorBoard tracks use one shared peak-safe gain, preserving relative levels; original float WAV files are unchanged. Existing events remain in the old TensorBoard tags. Resume existing training normally to enable this monitoring.
+
+## Interventional codec audit
+
+```sh
+python asmr.py audit-codec pcm12 runs/audit-spatial --codec runs/codec12-spatial.pt --clips 3 --oracle-steps 60
+```
+Run against a stable checkpoint (atomic checkpoint replacement means it is safe to load during training, but use the same snapshot for comparison). This does not update any weights. It compares encoder mean vs posterior sample, zero latent, direct PQMF roundtrip, channel swap, quarter-gain input and fractional-hop shift. The latent oracle optimizes individual codes with the decoder fixed; a large improvement suggests the encoder/regularization is limiting reconstruction; a small improvement is inconclusive (local optimization and decoder capacity are alternatives). Fixed-frequency noise bursts with known stereo delay/gain are OOD stress tests. Filterbank evidence separates coherent reconstruction and orthogonal output, measures modulation spectra and stride-locked residual hypotheses. No scalar is claimed to predict tingle efficacy. Automatic lightweight real-clip probes run at preview checkpoints; disable with --no-audit-previews. Explicit audit reports go in runs/<name>/report.json for Git reporting.
