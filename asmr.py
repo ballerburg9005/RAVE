@@ -23,6 +23,7 @@ from monitor import Monitor
 from evaluation import audio_metrics, latent_report
 from listener import listen
 from prior_utils import EMA, flow_times, validate_flow, temporal_features
+from previews import choose_clips
 import torch.nn.functional as F
 
 SR, HOP, DIM = 12000, 512, 32  # preview defaults; manifests/checkpoints set runtime geometry
@@ -375,7 +376,12 @@ def train_codec(a):
         if dm["source_cache"]!=fingerprint: raise ValueError("Degraded cache does not match PCM cache")
     train_set=Windows(a.cache,tr,n,a.seed+1)
     val_set=Windows(a.cache,va,n,a.seed+2)
+    # Preserve the original validation curve for resumed runs; add a separate
+    # diverse, long-clip monitor instead of silently changing its definition.
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
+    preview_n=frames(a.audio_seconds)*HOP
+    preview_rows=choose_clips(a.cache,va,preview_n,a.audio_clips,a.seed+17)
+    if not preview_rows: preview_rows=choose_clips(a.cache,va,n,a.audio_clips,a.seed+17)
     lossfn=AudioLoss(SR).to(a.device)
     opt=torch.optim.AdamW(ae.parameters(),lr=a.lr)
     step=0
@@ -438,6 +444,25 @@ def train_codec(a):
             monitor.scalars(step,**{"validation/loss":val,"performance/peak_vram_gib":mem,"validation/reconstruction_peak":float(np.abs(rec).max())})
             if step==initial_step+1: monitor.audio("audio/reference",ref,SR,step)
             monitor.audio("audio/reconstruction",rec,SR,step)
+            # Keep the same long references across updates, one per source
+            # when possible. Distinct tags avoid mixing audio clips in TB.
+            panel=[]
+            for k,(audio,meta) in enumerate(preview_rows):
+                label=f"clip-{k+1:02d}"
+                z=encode_blocks(ae,audio)
+                reconstruction=decode_blocks(ae,z)
+                folder=out/"diverse"/label
+                if not (folder/"reference.wav").exists() or step==initial_step+1:
+                    write_audio(folder/"reference.wav",audio.T)
+                    monitor.audio("diverse/"+label+"/reference",audio.T,SR,step)
+                write_audio(folder/f"step-{step}.wav",reconstruction)
+                monitor.audio("diverse/"+label+"/reconstruction",reconstruction,SR,step)
+                q=audio_metrics(audio.T,reconstruction,SR)
+                panel.append(dict(meta,clip=label,**q))
+            if panel:
+                atomic_json(out/"diverse"/f"step-{step}.json",dict(step=step,sample_rate=SR,clips=panel))
+                for key in ("snr_db","ild_error_db","spectral_log_error_db","stereo_correlation_error"):
+                    monitor.scalars(step,**{"diverse_validation/"+key:float(np.mean([q[key] for q in panel]))})
             last_save=time.monotonic()
     checkpoint()
     monitor.close()
@@ -972,6 +997,8 @@ def main():
     q.add_argument("--beta",type=positive,default=1e-4)
     q.add_argument("--degraded",help="Optional paired Opus degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)
+    q.add_argument("--audio-clips",type=integer,default=6,help="Number of diverse held-out audio previews")
+    q.add_argument("--audio-seconds",type=positive,default=10,help="Duration of each diverse validation preview")
     q.add_argument("--seed",type=int,default=42)
     q.add_argument("--progress-every",type=positive,default=10,help="Print live ETA every N seconds")
     q.add_argument("--log-every",type=integer,default=20,help="TensorBoard training scalar interval in optimizer updates")

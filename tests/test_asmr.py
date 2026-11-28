@@ -12,9 +12,31 @@ from unittest.mock import patch
 from progress import Progress, duration
 from monitor import Monitor
 from listener import record_event
+from previews import choose_clips
 from prior_utils import EMA, validate_flow, temporal_features, flow_times
 
 class Tests(unittest.TestCase):
+    def test_diverse_previews(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows=[]
+            for i in range(3):
+                name=f"{i}.npy";x=np.random.default_rng(i).normal(0,.03,(2,4096)).astype(np.float32)
+                np.save(Path(d)/name,x)
+                rows.append(dict(file=name,source=name,frames=4096,offset_samples=0))
+            a=choose_clips(d,rows,1024,3,7);b=choose_clips(d,rows,1024,3,7)
+            self.assertEqual(len({m["source"] for _,m in a}),3)
+            self.assertEqual([m for _,m in a],[m for _,m in b])
+            self.assertTrue(all(np.array_equal(x,y) for (x,_),(y,_) in zip(a,b)))
+    def test_higher_rate_codec_shapes(self):
+        for sr in (24000,48000):
+            m=Codec(sr=sr,width=4,dim=8,depth=1)
+            x=torch.randn(1,2,m.hop*4)*.03
+            y,k=m(x)
+            self.assertEqual(y.shape,x.shape)
+            loss=AudioLoss(sr)(x,y)+.0001*k
+            self.assertTrue(torch.isfinite(loss));loss.backward()
+            self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters()))
+
     def test_prior_ema_and_validation(self):
         torch.manual_seed(7)
         m=Prior(32,1,8,4,conditional=True)
