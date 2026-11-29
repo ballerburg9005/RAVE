@@ -266,7 +266,8 @@ def train(a):
     torch.set_float32_matmul_precision("high")
     ae,ck,codec_hash,diagnostic=load_frozen(a.codec,a.device)
     out=Path(a.output)
-    if out.exists() and any(out.iterdir()):raise ValueError("Choose a new output directory")
+    if a.resume and not (out/"transformer.pt").exists():raise ValueError("No transformer checkpoint to resume")
+    if not a.resume and out.exists() and any(out.iterdir()):raise ValueError("Choose a new output directory or --resume")
     if a.latent_cache:
         if diagnostic:raise ValueError("Capacity states require the PCM diagnostic path")
         from autoregressive_prior import ContiguousWindows
@@ -279,6 +280,7 @@ def train(a):
         va_loader=ContiguousWindows(a.pcm,va_rows,a.context,a.seed+21,ae.hop)
         fixed=(va_loader.batch(a.val_clips)-mean)/std
         get_batch=lambda: ((tr_loader.batch(a.batch)-mean)/std).to(a.device)
+        window_rng=tr_loader.rng
         meta=dict(latent_cache_hash=fingerprint,train_sources=sorted({r["source"] for r in tr_rows}),
                   validation_sources=sorted({r["source"] for r in va_rows}))
         train_count=len(tr_loader.segments);val_count=len(va_loader.segments)
@@ -289,6 +291,7 @@ def train(a):
         rng_windows=random.Random(a.seed+20)
         fixed=batch(va,a.val_clips,a.context,random.Random(a.seed+21),"cpu")
         get_batch=lambda: batch(tr,a.batch,a.context,rng_windows,a.device)
+        window_rng=rng_windows
         train_count=len(tr);val_count=len(va)
     codec_geometry=dict(slow_dim=ae.base_dim,fast_dim=ae.transient_dim,factor=ae.hop//ae.transient_stride)
     del ae,ck
@@ -300,6 +303,17 @@ def train(a):
     rng=random.Random(a.seed+20)
     out.mkdir(parents=True,exist_ok=True)
     started=time.monotonic();step=0;reports=[]
+    settings=dict(seed=a.seed,batch=a.batch,lr=a.lr,cohorts=meta,latent_cache=a.latent_cache)
+    elapsed_before=0.
+    if a.resume:
+        saved=torch.load(out/"transformer.pt",map_location="cpu",weights_only=True)
+        if saved["codec_hash"]!=codec_hash or saved["config"]!=config or saved["settings"]!=settings:
+            raise ValueError("Resume requires same codec, data selection and model settings")
+        torch.testing.assert_close(saved["mean"],mean);torch.testing.assert_close(saved["std"],std)
+        model.load_state_dict(saved["model"]);opt.load_state_dict(saved["optimizer"])
+        rng.setstate(saved["rng"]);window_rng.setstate(saved["window_rng"])
+        step=saved["step"];reports=saved["reports"];elapsed_before=saved["elapsed_seconds"]
+        del saved
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}; train sequences {train_count}, validation {val_count}; diagnostic codec={diagnostic}",flush=True)
     while step<a.steps and (a.minutes is None or time.monotonic()-started<a.minutes*60):
         model.train()
@@ -315,12 +329,14 @@ def train(a):
         if step==1 or step%a.every==0 or step==a.steps or (a.minutes is not None and time.monotonic()-started>=a.minutes*60):
             model.eval()
             scores=score(model,fixed.to(a.device))
-            report=dict(step=step,loss=float(loss.detach()),elapsed_seconds=time.monotonic()-started,validation=scores)
+            report=dict(step=step,loss=float(loss.detach()),elapsed_seconds=elapsed_before+time.monotonic()-started,validation=scores)
             reports.append(report)
             asmr.atomic_json(out/"report.json",dict(codec_hash=codec_hash,diagnostic_codec=diagnostic,
                 config=config,cohorts=meta,reports=reports))
             asmr.save_checkpoint(out/"transformer.pt",dict(kind="multirate-ar-v1",codec_hash=codec_hash,
-                diagnostic_codec=diagnostic,config=config,step=step,model=model.state_dict(),mean=mean,std=std))
+                diagnostic_codec=diagnostic,config=config,step=step,model=model.state_dict(),mean=mean,std=std,
+                optimizer=opt.state_dict(),settings=settings,rng=rng.getstate(),window_rng=window_rng.getstate(),
+                reports=reports,elapsed_seconds=report["elapsed_seconds"]))
             print(report,flush=True)
     if asmr.file_hash(a.codec)!=codec_hash:raise RuntimeError("Codec changed during experiment")
     if not a.latent_cache and a.preview_seconds>0:
@@ -361,6 +377,7 @@ def main():
     sub=p.add_subparsers(dest="command",required=True)
     q=sub.add_parser("train");q.set_defaults(func=train)
     q.add_argument("pcm");q.add_argument("output");q.add_argument("--codec",required=True)
+    q.add_argument("--resume",action="store_true")
     q.add_argument("--latent-cache",action="store_true",help="Use full prepared production latent cache instead of PCM diagnostic clips")
     q.add_argument("--allow-new-pcm",action="store_true",help="Allow larger PCM cache for capacity diagnostics; still exclude capacity source IDs")
     q.add_argument("--clip-seconds",type=float,default=12)
