@@ -291,3 +291,20 @@ The new validation interval avoids mandatory full previews every five minutes; t
 ## Trigger-conditioned texture layer (research direction)
 
 Background layers for real artists are a distinct use case from generating a believable performer. Learned clustering or a predictive event encoder could condition the prior on breath, cloth, brushing, tapping and other acoustic families without manually labeled training data. Correlated/colored latent initialization is a separate experiment: use the same noise process at training and generation, rather than feeding an out-of-distribution noise prior into an existing Gaussian-trained flow. The waveform decoder already has learned, spatially correlated filtered excitation; it is not a substitute for an action-level conditional prior. Use matched-duration, matched-seed and matched-gain comparisons to disentangle stochasticity, numerical solver resolution and audio fidelity. Preserve the current baseline.
+
+
+## Browser playback quality and fast telemetry publishing
+
+New TensorBoard audio events are encoded at 48 kHz using explicit high-quality stereo polyphase FIR resampling with a Kaiser window, followed by deterministic TPDF dither to browser-compatible PCM16. Reference and reconstruction use a shared gain after resampling to avoid intersample clipping; no per-channel normalization, EQ, dynamic compression, or alteration of original float WAV files. This is a playback-path experiment, not improved codec bandwidth. Older TensorBoard events retain the old encoding. Re-export an exact existing recording into a fresh audio-only run without restarting training:
+
+```sh
+python monitor.py runs/hier12-samples/step-14000.wav --step 14000 --logdir runs/tensorboard/hier12-playback48
+```
+
+Compare against the original TensorBoard event and the same disk WAV via mpv. For paired codec previews add `--reference runs/<codec>-samples/step-N.reference.wav`. New training processes automatically use the new encoding; already-running processes must be restarted to pick it up. Playback logs are larger at 48 kHz. This cannot guarantee identical output from the browser and ALSA device.
+
+```sh
+python training_report.py --publish --metrics-only
+```
+
+The scalar reader now skips large non-scalar TFRecord payloads emitted by our own monitor, retains resume purge markers and reports per-run timings. It is specialized to this repository's individual small scalar events, not a general-purpose TensorBoard parser. Metrics-only skips opted-in public audio diagnostics for that invocation without changing the stored preference or deleting previously uploaded audio. Normal `--publish` keeps that preference, reports audio-analysis progress and reuses unchanged audio pair diagnostics from a local cache. Capacity-test snapshots and hierarchy losses are included in the numeric report. No weights or corpus files are published.
