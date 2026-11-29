@@ -207,7 +207,7 @@ def collect(a,ae,ck,diagnostic):
     m,fingerprint=asmr.manifest(a.pcm,"pcm-v1")
     if m["sample_rate"]!=ae.sr:raise ValueError("PCM sample rate mismatch")
     original=ck["settings"]["cache"] if diagnostic else ck.get("cache")
-    if original!=fingerprint:raise ValueError("Use original codec PCM cache")
+    if original!=fingerprint and not (diagnostic and a.allow_new_pcm):raise ValueError("Use original codec PCM cache, or --allow-new-pcm for capacity diagnostic on a larger cache")
     n=math.ceil(a.clip_seconds*ae.sr/ae.hop)*ae.hop
     reports=ck.get("reports",[])
     seen={r["source"] for r in reports[0]["clips"]} if diagnostic and reports else set()
@@ -265,25 +265,43 @@ def train(a):
     ae,ck,codec_hash,diagnostic=load_frozen(a.codec,a.device)
     out=Path(a.output)
     if out.exists() and any(out.iterdir()):raise ValueError("Choose a new output directory")
-    tr,va,meta=collect(a,ae,ck,diagnostic)
+    if a.latent_cache:
+        if diagnostic:raise ValueError("Capacity states require the PCM diagnostic path")
+        from autoregressive_prior import ContiguousWindows
+        m,fingerprint=asmr.read_cache(a.pcm)
+        if m["codec_hash"]!=codec_hash or (m["sample_rate"],m["hop"],m["dim"])!=(ae.sr,ae.hop,ae.dim):
+            raise ValueError("Latent cache must match exact frozen codec")
+        tr_rows,va_rows=asmr.split_entries(m["entries"],1,a.seed,set(m["holdout"]))
+        mean,std=asmr.stats(a.pcm,tr_rows)
+        tr_loader=ContiguousWindows(a.pcm,tr_rows,a.context,a.seed+20,ae.hop)
+        va_loader=ContiguousWindows(a.pcm,va_rows,a.context,a.seed+21,ae.hop)
+        fixed=(va_loader.batch(a.val_clips)-mean)/std
+        get_batch=lambda: ((tr_loader.batch(a.batch)-mean)/std).to(a.device)
+        meta=dict(latent_cache_hash=fingerprint,train_sources=sorted({r["source"] for r in tr_rows}),
+                  validation_sources=sorted({r["source"] for r in va_rows}))
+        train_count=len(tr_loader.segments);val_count=len(va_loader.segments)
+    else:
+        tr,va,meta=collect(a,ae,ck,diagnostic)
+        mean=tr.mean((0,1));std=tr.std((0,1),unbiased=False).clamp_min(1e-4)
+        tr=(tr-mean)/std;va=(va-mean)/std
+        rng_windows=random.Random(a.seed+20)
+        fixed=batch(va,a.val_clips,a.context,random.Random(a.seed+21),"cpu")
+        get_batch=lambda: batch(tr,a.batch,a.context,rng_windows,a.device)
+        train_count=len(tr);val_count=len(va)
     codec_geometry=dict(slow_dim=ae.base_dim,fast_dim=ae.transient_dim,factor=ae.hop//ae.transient_stride)
     del ae,ck
-    mean=tr.mean((0,1));std=tr.std((0,1),unbiased=False).clamp_min(1e-4)
-    tr=(tr-mean)/std;va=(va-mean)/std
     config=dict(**codec_geometry,width=a.width,
                 layers=a.layers,local_width=a.local_width,local_layers=a.local_layers,
                 components=a.components,context=a.context)
     model=MultiRateTransformer(**config).to(a.device)
     opt=torch.optim.AdamW(model.parameters(),lr=a.lr)
     rng=random.Random(a.seed+20)
-    # fixed independent validation windows, sampled once
-    fixed=batch(va,a.val_clips,a.context,random.Random(a.seed+21),"cpu")
     out.mkdir(parents=True,exist_ok=True)
     started=time.monotonic();step=0;reports=[]
-    print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}; train clips {len(tr)}, validation {len(va)}; diagnostic codec={diagnostic}",flush=True)
+    print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}; train sequences {train_count}, validation {val_count}; diagnostic codec={diagnostic}",flush=True)
     while step<a.steps and (a.minutes is None or time.monotonic()-started<a.minutes*60):
         model.train()
-        x=batch(tr,a.batch,a.context,rng,a.device)
+        x=get_batch()
         u=rng.random()
         history,current=(True,True) if u<.70 else ((False,True) if u<.82 else ((True,False) if u<.94 else (False,False)))
         opt.zero_grad(set_to_none=True)
@@ -316,7 +334,7 @@ def generate(a):
     with torch.no_grad():
         z=model.generate(n,temperature=a.temperature,generator=generator)
         z=z*ck["std"].to(a.device)+ck["mean"].to(a.device)
-        y=ae.decode(z.transpose(1,2).contiguous(),noise=False)[0].T.cpu().numpy()
+        y=ae.decode(z.transpose(1,2).contiguous(),noise=not diagnostic and not getattr(ae,"structure_only",False))[0].T.cpu().numpy()
     asmr.write_audio(a.output,y[:round(a.seconds*ae.sr)])
     if diagnostic:print("Diagnostic codec only; audio is not a production-quality assessment.",flush=True)
 
@@ -326,6 +344,8 @@ def main():
     sub=p.add_subparsers(dest="command",required=True)
     q=sub.add_parser("train");q.set_defaults(func=train)
     q.add_argument("pcm");q.add_argument("output");q.add_argument("--codec",required=True)
+    q.add_argument("--latent-cache",action="store_true",help="Use full prepared production latent cache instead of PCM diagnostic clips")
+    q.add_argument("--allow-new-pcm",action="store_true",help="Allow larger PCM cache for capacity diagnostics; still exclude capacity source IDs")
     q.add_argument("--clip-seconds",type=float,default=12)
     q.add_argument("--clips",type=int,default=32);q.add_argument("--val-clips",type=int,default=8)
     q.add_argument("--context",type=int,default=128)
