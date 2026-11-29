@@ -676,6 +676,25 @@ def train_codec(a):
     torch.set_float32_matmul_precision("high")
     m,fingerprint=manifest(a.cache,"pcm-v1")
     resume_ck=torch.load(a.checkpoint,map_location="cpu",weights_only=True) if a.resume else None
+    capacity_path=getattr(a,"init_capacity",None)
+    capacity_ck=None
+    capacity_hash=None
+    if capacity_path:
+        if a.resume or a.init_from or not a.structure_only:
+            raise ValueError("--init-capacity is a new structure-only corpus run, not resume or --init-from")
+        if Path(capacity_path).resolve()==Path(a.checkpoint).resolve():
+            raise ValueError("Use a separate output checkpoint")
+        capacity_hash=file_hash(capacity_path)
+        capacity_ck=torch.load(capacity_path,map_location="cpu",weights_only=True)
+        if file_hash(capacity_path)!=capacity_hash or not capacity_ck.get("reports") or capacity_ck.get("step",0)<1:
+            raise ValueError("Expected stable trained capacity state")
+        cap_settings=capacity_ck["settings"]
+        if cap_settings["cache"]!=fingerprint or cap_settings["seed"]!=a.seed:
+            raise ValueError("Use original capacity PCM cache and seed for the controlled corpus fork")
+        if a.seconds is None:a.seconds=cap_settings["seconds"]
+        if a.seconds!=cap_settings["seconds"]:
+            raise ValueError("Use the original capacity crop duration for this diagnostic fork")
+        a.architecture=cap_settings["config"]["architecture"]
     if resume_ck is not None or a.init_from:
         source_config=resume_ck["config"] if resume_ck is not None else torch.load(a.init_from,map_location="cpu",weights_only=True)["config"]
         if source_config.get("architecture")=="hq":
@@ -683,7 +702,7 @@ def train_codec(a):
                                  ("loss_profile","legacy"),("signal_path","legacy"),("latent_rate_multiplier",1),("transient_dim",0),("transient_stride",64)):
                 if getattr(a,attr,None) is None:setattr(a,attr,source_config.get(attr,default))
             if source_config.get("fidelity"):a.fidelity=True
-    config=codec_config(a,m["sample_rate"])
+    config=capacity_ck["settings"]["config"] if capacity_ck is not None else codec_config(a,m["sample_rate"])
     ae=build_codec(config).to(a.device)
     geometry(ae.sr,ae.hop,ae.dim)
     n=frames(a.seconds if a.seconds is not None else (4. if isinstance(ae,HQCodec) else 1.3))*HOP
@@ -691,6 +710,10 @@ def train_codec(a):
         raise ValueError(f"HQ crop too short for valid-signal training; use --seconds >= {(2*ae.valid_margin+SR//4)/SR:.2f}")
     tr,va=split_entries(m["entries"],n,a.seed)
     holdout=sorted({r["source"] for r in va})
+    if capacity_ck is not None:
+        fitted={r["source"] for r in capacity_ck["reports"][0]["clips"]}
+        if fitted.intersection(holdout):
+            raise ValueError("Capacity fitted sources overlap corpus validation")
     degradation_hash=None
     if a.degraded:
         dm,degradation_hash=manifest(a.degraded,"degradation-v1")
@@ -723,6 +746,12 @@ def train_codec(a):
     bootstrap_parent=False
     stochastic_warmup=0
     beta_origin=0
+    if capacity_ck is not None:
+        ae.load_state_dict(capacity_ck["model"])
+        parent_hash=capacity_hash
+        init_step=capacity_ck["step"]
+        print(f"Forked capacity weights at step {init_step}; fresh optimizer and random corpus windows, held-out sources unchanged",flush=True)
+        del capacity_ck
     if a.init_from:
         if Path(a.init_from).resolve()==Path(a.checkpoint).resolve(): raise ValueError("Use a new output checkpoint for --init-from")
         parent_hash=file_hash(a.init_from)
@@ -1829,6 +1858,7 @@ def main():
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--spatial-weight",type=float,default=0.,help="Optional extra local binaural loss; use --init-from for an A/B fork")
     q.add_argument("--init-from",help="Start new codec run from matching existing weights with fresh optimizer")
+    q.add_argument("--init-capacity",help="Fork deterministic capacity weights into random-window corpus training on the same PCM cache and split")
     q.add_argument("--structure-only",action="store_true",help="HQ deterministic representation bootstrap: bypass posterior and decoder noise, no KL; later fork with --init-from")
     q.add_argument("--audio-clips",type=integer,help="Override fixed preview count")
     q.add_argument("--rotating-clips",type=integer,help="Override rotating preview count")
