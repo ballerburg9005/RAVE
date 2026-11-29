@@ -320,8 +320,17 @@ def train(a):
         p=ema.model.plan(full,n,a.preview_steps,a.seed+5,a.device)
         x=render_detail(h,p,window,overlap,a.detail_steps,a.seed+6)[:requested*h.block]
         monitor.scalars(step,**{"generated_latents/"+k:v for k,v in temporal_features(x[None],asmr.SR/asmr.HOP).items()})
-        monitor.scalars(step,**{"reference_events/"+k:v for k,v in temporal_features(fixed,1/seconds).items()})
-        monitor.scalars(step,**{"generated_events/"+k:v for k,v in temporal_features(p[None,:requested],1/seconds).items()})
+        def event_metrics(z):
+            # Event-rate observations cannot resolve sub-event lags.
+            centered=z.float()-z.float().mean(1,keepdim=True)
+            out={"std":float(z.float().std(unbiased=False))}
+            for lag in (1,2,4,8,16,32,64):
+                if lag>=z.shape[1]:continue
+                a,b=centered[:,:-lag],centered[:,lag:]
+                out[f"correlation_lag_{lag}_events"]=float((a*b).mean()/(a.square().mean()*b.square().mean()).sqrt().clamp_min(1e-8))
+            return out
+        monitor.scalars(step,**{"reference_events/"+k:v for k,v in event_metrics(fixed).items()})
+        monitor.scalars(step,**{"generated_events/"+k:v for k,v in event_metrics(p[None,:requested]).items()})
         z=(x*std+mean).T.cpu().numpy()
         y=asmr.decode_blocks(ae,z)[:round(a.preview_seconds*asmr.SR)]
         out=Path(a.checkpoint).parent/(Path(a.checkpoint).stem+"-samples")
