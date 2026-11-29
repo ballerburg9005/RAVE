@@ -108,6 +108,10 @@ class Tests(unittest.TestCase):
                 cap=json.loads((root/"capacity"/"report.json").read_text())
                 self.assertEqual([v["step"] for v in cap["snapshots"]],[0,1])
                 self.assertEqual(cap["latent_frames_per_second"],46.875)
+                run("capacity-test",pcm,root/"capacity","--width",4,"--dim",8,"--depth",1,"--steps",2,"--seconds",4,"--clips",1,"--device","cpu","--resume")
+                cap=json.loads((root/"capacity"/"report.json").read_text())
+                self.assertEqual([v["step"] for v in cap["snapshots"]],[0,1,2])
+                self.assertEqual(torch.load(root/"capacity"/"capacity-state.pt",map_location="cpu",weights_only=True)["step"],2)
             if sr==12000:run("doctor","--architecture","hq","--width",4,"--dim",8,"--depth",1,"--batch",1,"--steps",1,"--crop",4,"--cache",pcm,"--context",1,"--prior-width",32,"--prior-layers",1,"--prior-batch",1,"--phase2","--device","cpu")
             args=["--architecture","hq","--width",4,"--dim",8,"--depth",1,"--seconds",4,"--batch",1,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu"]
             if sr==48000:args+=["--fidelity"]
@@ -775,7 +779,7 @@ class Tests(unittest.TestCase):
         from autoregressive_prior import Planner,render_detail,ContiguousWindows
         from hierarchical_prior import Hierarchy
         torch.manual_seed(123)
-        m=Planner(rank=4,width=64,layers=2,horizons=[1,3,5])
+        m=Planner(rank=4,width=64,layers=2,horizons=[1,3,5],forecast=True)
         x=torch.randn(2,12,4)
         changed=x.clone();changed[:,6:]+=10
         # The state predicting token six must not see token six or later.
@@ -783,6 +787,14 @@ class Tests(unittest.TestCase):
         loss,future=m.loss(x)
         (loss+future).backward()
         self.assertTrue(all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None))
+        self.assertTrue(torch.isfinite(m.forecast.weight.grad).all())
+        opt=torch.optim.AdamW(m.parameters(),lr=.001)
+        opt.step();opt.zero_grad(set_to_none=True)
+        loss,future=m.loss(x);(loss+future).backward()
+        self.assertGreater(float(m.forecast.weight.grad.abs().sum()),0.)
+        r=m.eval().history_test(x,3,42)
+        self.assertEqual(len(r),3)
+        self.assertTrue(all(np.isfinite(r)))
         p=m.eval().plan(11,6,2,42,"cpu")
         self.assertEqual(tuple(p.shape),(11,4))
         self.assertTrue(torch.equal(p,m.plan(11,6,2,42,"cpu")))
