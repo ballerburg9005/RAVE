@@ -63,7 +63,7 @@ def main():
         ck=torch.load(path,map_location="cpu",weights_only=True)
         cfg=ck["config"]
         expected=dict(sr=48000,width=96,dim=128,depth=3,architecture="hq",upsample="transpose",
-                      noise_coherence="complex",loss_profile="fidelity",signal_path="full",fidelity=True,latent_rate_multiplier=2)
+                      noise_coherence="complex",loss_profile="fidelity-v2",signal_path="full",fidelity=True,latent_rate_multiplier=2)
         if cfg!=expected or ck["step"]!=step or ck.get("structure_only",False)!=structure or ck.get("stochastic_scale",1.)!=scale:
             raise RuntimeError("Unexpected full-width checkpoint geometry or stage")
         if not all(torch.isfinite(v).all() for v in ck["model"].values() if v.is_floating_point()):
