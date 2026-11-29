@@ -110,7 +110,8 @@ class Tests(unittest.TestCase):
                 self.assertEqual(cap["latent_frames_per_second"],46.875)
             if sr==12000:run("doctor","--architecture","hq","--width",4,"--dim",8,"--depth",1,"--batch",1,"--steps",1,"--crop",4,"--cache",pcm,"--context",1,"--prior-width",32,"--prior-layers",1,"--prior-batch",1,"--phase2","--device","cpu")
             args=["--architecture","hq","--width",4,"--dim",8,"--depth",1,"--seconds",4,"--batch",1,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu"]
-            if sr==12000:
+            if sr==48000:args+=["--fidelity"]
+            if sr in (12000,48000):
                 boot=root/"bootstrap.pt"
                 run("train-codec",pcm,boot,*args,"--structure-only","--steps",1)
                 run("train-codec",pcm,boot,*args,"--structure-only","--steps",2,"--resume")
@@ -120,7 +121,7 @@ class Tests(unittest.TestCase):
                 self.assertEqual(load_codec(c,"cpu").stochastic_scale,.5)
             else:run("train-codec",pcm,c,*args,"--steps",1)
             first=torch.load(c,map_location="cpu",weights_only=True)
-            if sr==12000:
+            if sr in (12000,48000):
                 self.assertEqual(first["beta_origin"],0)
                 self.assertEqual(first["stochastic_warmup"],2)
                 self.assertFalse((root/"hq.best.pt").exists())
@@ -133,6 +134,9 @@ class Tests(unittest.TestCase):
             self.assertEqual(first["lr_schedule"],final["lr_schedule"])
             self.assertEqual(final["step"],2)
             self.assertEqual(final["stochastic_scale"],1.)
+            if sr==48000:
+                self.assertTrue(final["config"]["fidelity"])
+                self.assertEqual(final["config"]["latent_rate_multiplier"],2)
             run("refine-codec",pcm,ref,"--batch",1,"--critic-width",4,"--warmup",0,"--steps",1,"--codec",c,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu")
             refined=torch.load(ref,map_location="cpu",weights_only=True)
             self.assertTrue(all(torch.equal(v,refined["model"][k]) for k,v in final["model"].items() if k.startswith("encoder.")))
