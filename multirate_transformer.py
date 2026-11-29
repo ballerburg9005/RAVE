@@ -152,10 +152,12 @@ class MultiRateTransformer(nn.Module):
         return Mixture.nll(sp,slow).mean()+Mixture.nll(fp,fast).mean()
 
     @torch.no_grad()
-    def generate(self,frames,batch=1,temperature=1.,generator=None):
+    def generate(self,frames,batch=1,temperature=1.,generator=None,slow_guide=None):
         # Global KV cache: only one global position per slow block.
         # Local attention restarts each block and receives all prior blocks
         # via h. No future fast or slow values are available at inference.
+        if slow_guide is not None and slow_guide.shape!=(batch,frames,self.slow_dim):
+            raise ValueError("Incorrect slow guide shape")
         caches=[None]*len(self.global_blocks)
         h=self.bos.expand(batch,-1,-1)
         output=[]
@@ -163,7 +165,7 @@ class MultiRateTransformer(nn.Module):
             for j,block in enumerate(self.global_blocks):
                 h,caches[j]=block(h,caches[j],i,self.context)
             state=self.global_norm(h)
-            slow=Mixture.sample(self.slow_head(state),temperature,generator)
+            slow=Mixture.sample(self.slow_head(state),temperature,generator) if slow_guide is None else slow_guide[:,i:i+1]
             base=self.local_context(state)+self.local_slow(slow)
             lc=[None]*len(self.local_blocks)
             previous=torch.zeros(batch,1,self.fast_dim,device=h.device,dtype=h.dtype)
@@ -305,7 +307,8 @@ def train(a):
         u=rng.random()
         history,current=(True,True) if u<.70 else ((False,True) if u<.82 else ((True,False) if u<.94 else (False,False)))
         opt.zero_grad(set_to_none=True)
-        loss=model.loss(x,history,current)
+        with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=x.is_cuda and torch.cuda.is_bf16_supported()):
+            loss=model.loss(x,history,current)
         if not torch.isfinite(loss):raise RuntimeError("Nonfinite transformer objective")
         loss.backward();nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
         opt.step();step+=1
@@ -320,6 +323,20 @@ def train(a):
                 diagnostic_codec=diagnostic,config=config,step=step,model=model.state_dict(),mean=mean,std=std))
             print(report,flush=True)
     if asmr.file_hash(a.codec)!=codec_hash:raise RuntimeError("Codec changed during experiment")
+    if not a.latent_cache and a.preview_seconds>0:
+        ae,_,_,_=load_frozen(a.codec,a.device)
+        n=min(va.shape[1],math.ceil(a.preview_seconds*ae.sr/ae.hop))
+        target=va[:1,:n].to(a.device)
+        slow,fast=unpack(target,model.slow_dim,model.fast_dim,model.factor)
+        model.eval()
+        g=torch.Generator(device=a.device).manual_seed(a.seed+30)
+        with torch.no_grad():
+            generated=model.generate(n,temperature=1.,generator=g,slow_guide=slow)
+            for label,z in [("codec-reference",target),("slow-only-zero-fast",pack(slow,torch.zeros_like(fast))), ("real-slow-generated-fast",generated)]:
+                z=z*std.to(a.device)+mean.to(a.device)
+                if label=="slow-only-zero-fast":z[...,model.slow_dim:]=0
+                y=ae.decode(z.transpose(1,2).contiguous(),noise=False)[0].T.cpu().numpy()
+                asmr.write_audio(out/(label+".wav"),y)
 
 
 def generate(a):
@@ -353,6 +370,7 @@ def main():
     q.add_argument("--local-width",type=int,default=96);q.add_argument("--local-layers",type=int,default=2)
     q.add_argument("--components",type=int,default=8);q.add_argument("--batch",type=int,default=4)
     q.add_argument("--steps",type=int,default=2000);q.add_argument("--minutes",type=float)
+    q.add_argument("--preview-seconds",type=float,default=2,help="Held-out real slow guide + sampled fast audio diagnostic; zero disables")
     q.add_argument("--every",type=int,default=200);q.add_argument("--lr",type=float,default=2e-4)
     q=sub.add_parser("generate");q.set_defaults(func=generate)
     q.add_argument("checkpoint");q.add_argument("output");q.add_argument("--codec",required=True)
