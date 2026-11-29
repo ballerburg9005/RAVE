@@ -477,3 +477,27 @@ step cap, `--minutes` a per-invocation training budget.
 
 Run CPU architecture regressions with
 `python -m unittest discover -s tests -p test_multirate_transformer.py`.
+
+
+## Controlled adversarial capacity follow-up
+
+If deterministic capacity reconstruction plateaus with metallic codec
+artifacts, test the existing full HQ critics before redesigning the codec
+or training the prior further:
+
+```bash
+python capacity_refine.py pcm48-test runs/capacity48-micro-adv --codec runs/capacity48-micro/capacity-state.pt --minutes 30
+```
+
+The original checkpoint is read-only. The diagnostic uses the exact original
+PCM windows, freezes the encoder, and keeps decoder excitation off. It
+trains the full-width HQ critics (100 critic-only warmup steps) and then
+the decoder with the original reconstruction objective, adversarial loss
+and feature matching. Step 0 is the original codec reconstruction; later
+WAVs have the identical source, alignment and gain. Separate held-out
+examples reveal whether the effect extends outside the four fit windows.
+The diagnostic is intentionally not a production codec, and cannot
+establish corpus generalization. Resume using the same settings plus
+`--resume`. Listen for metallic ringing, broadband artificial texture,
+and preservation of the original sub-millisecond events; a GAN may
+improve texture while worsening waveform metrics or vice versa.
