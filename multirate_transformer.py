@@ -315,7 +315,9 @@ def train(a):
         step=saved["step"];reports=saved["reports"];elapsed_before=saved["elapsed_seconds"]
         del saved
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}; train sequences {train_count}, validation {val_count}; diagnostic codec={diagnostic}",flush=True)
-    while step<a.steps and (a.minutes is None or time.monotonic()-started<a.minutes*60):
+    def active():
+        return (a.steps is None or step<a.steps) and (a.minutes is None or time.monotonic()-started<a.minutes*60)
+    while active():
         model.train()
         x=get_batch()
         u=rng.random()
@@ -326,7 +328,7 @@ def train(a):
         if not torch.isfinite(loss):raise RuntimeError("Nonfinite transformer objective")
         loss.backward();nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
         opt.step();step+=1
-        if step==1 or step%a.every==0 or step==a.steps or (a.minutes is not None and time.monotonic()-started>=a.minutes*60):
+        if step==1 or step%a.every==0 or not active():
             model.eval()
             scores=score(model,fixed.to(a.device))
             report=dict(step=step,loss=float(loss.detach()),elapsed_seconds=elapsed_before+time.monotonic()-started,validation=scores)
@@ -386,7 +388,7 @@ def main():
     q.add_argument("--width",type=int,default=192);q.add_argument("--layers",type=int,default=4)
     q.add_argument("--local-width",type=int,default=96);q.add_argument("--local-layers",type=int,default=2)
     q.add_argument("--components",type=int,default=8);q.add_argument("--batch",type=int,default=4)
-    q.add_argument("--steps",type=int,default=2000);q.add_argument("--minutes",type=float)
+    q.add_argument("--steps",type=int,help="Optional absolute update cap");q.add_argument("--minutes",type=float,help="Training minutes per invocation; default 10 when neither limit is supplied")
     q.add_argument("--preview-seconds",type=float,default=2,help="Held-out real slow guide + sampled fast audio diagnostic; zero disables")
     q.add_argument("--every",type=int,default=200);q.add_argument("--lr",type=float,default=2e-4)
     q=sub.add_parser("generate");q.set_defaults(func=generate)
@@ -396,7 +398,8 @@ def main():
         q.add_argument("--seed",type=int,default=42);q.add_argument("--device",default="cuda" if torch.cuda.is_available() else "cpu")
     a=p.parse_args()
     if a.command=="train":
-        if min(a.clips,a.val_clips,a.context,a.batch,a.steps,a.every,a.layers,a.local_layers,a.components,a.width,a.local_width)<=0 or a.clip_seconds<=0 or a.lr<=0 or (a.minutes is not None and a.minutes<=0):
+        if a.steps is None and a.minutes is None:a.minutes=10.
+        if min(a.clips,a.val_clips,a.context,a.batch,a.every,a.layers,a.local_layers,a.components,a.width,a.local_width)<=0 or (a.steps is not None and a.steps<=0) or a.clip_seconds<=0 or a.lr<=0 or (a.minutes is not None and a.minutes<=0):
             p.error("Training sizes and budgets must be positive")
     elif a.seconds<=0 or a.temperature<0:
         p.error("Duration must be positive and temperature nonnegative")
