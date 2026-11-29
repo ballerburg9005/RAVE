@@ -188,6 +188,61 @@ class Tests(unittest.TestCase):
         self.assertLess(float(lossfn.robust_spectral_distance(a,b,torch.tensor([[.01]]))),5.)
         self.assertGreater(float(lossfn.robust_spectral_distance(a,b,torch.tensor([[.01]]))),0.)
 
+    def test_native_microtransient_codec(self):
+        from hq_codec import HQCodec,HQAudioLoss
+        from codec_audit import microtransient_metrics
+        torch.manual_seed(52)
+        m=HQCodec(sr=48000,width=4,dim=8,depth=1,upsample="transpose",
+                  fidelity=True,latent_rate_multiplier=2,signal_path="full",
+                  noise_coherence="complex",loss_profile="fidelity-v3",
+                  transient_dim=4,transient_stride=64)
+        self.assertEqual((m.hop,m.dim,m.base_dim),(1024,72,8))
+        x=torch.randn(1,2,m.hop*16)*.001
+        pulse=torch.hann_window(14)*.65
+        x[0,0,8000:8014]+=pulse
+        x[0,1,8050:8064]-=pulse*.7
+        loss=HQAudioLoss(m)
+        same=sum(loss.microtransient_distance(x,x))
+        inverted=sum(loss.microtransient_distance(x,-x))
+        smooth=torch.nn.functional.avg_pool1d(x,49,1,24)
+        smeared=sum(loss.microtransient_distance(x,smooth))
+        self.assertEqual(float(same),0.)
+        self.assertGreater(float(inverted),float(same))
+        self.assertGreater(float(smeared),float(same))
+        y,kl=m(x)
+        self.assertEqual(y.shape,x.shape)
+        v=loss(x,y)+.005*kl
+        v.backward()
+        self.assertTrue(torch.isfinite(v))
+        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters()))
+        self.assertGreater(float(m.encoder.fast[-1].weight.grad.abs().sum()),0.)
+        self.assertGreater(float(m.decoder.transient.wave.weight.grad.abs().sum()),0.)
+        m.eval()
+        with torch.no_grad():
+            z=m.encode(x);self.assertEqual(tuple(z.shape),(1,72,16))
+            y=m.decode(z,noise=False)
+            zz=z.clone();zz[:,m.base_dim:]=0
+            self.assertFalse(torch.equal(y,m.decode(zz,noise=False)))
+            restored=HQCodec(**m.config).eval();restored.load_state_dict(m.state_dict())
+            self.assertTrue(torch.equal(y,restored.decode(z,noise=False)))
+            # Packing order is exactly reversible, including within-frame time.
+            fast=torch.arange(4*32,dtype=torch.float32).reshape(1,4,32)
+            packed=m.encoder.pack(fast)
+            unpacked=packed.reshape(1,16,4,2).permute(0,2,3,1).reshape_as(fast)
+            self.assertTrue(torch.equal(fast,unpacked))
+            # Independent local decoder windows agree away from their edges.
+            z=torch.randn(1,m.dim,128)*.1
+            full=m.decode(z,noise=False)
+            local=m.decode(z[...,16:112],offset=16,noise=False)
+            margin=m.valid_margin
+            self.assertTrue(torch.allclose(full[...,16*m.hop+margin:112*m.hop-margin],
+                local[...,margin:-margin],atol=1e-5,rtol=1e-4))
+        a=x[0].T.numpy()
+        q=microtransient_metrics(a,a,48000)
+        self.assertTrue(all(e["reference_events"]>0 and e["missing_events"]==0 and e["polarity_agreement"]==1 for e in q))
+        inv=microtransient_metrics(a,-a,48000)
+        self.assertTrue(all(e["polarity_agreement"]==0 for e in inv))
+
     def test_fidelity_codec_geometry_and_loss(self):
         from hq_codec import HQCodec,HQAudioLoss,DilatedResidual
         from asmr import codec_config
