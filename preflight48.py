@@ -32,6 +32,20 @@ def main():
     manifest=json.loads((cache/"manifest.json").read_text())
     if manifest.get("kind")!="pcm-v1" or manifest.get("sample_rate")!=48000:p.error("Expected native-rate 48 kHz PCM cache")
     if len({x["source"] for x in manifest["entries"]})<2:p.error("Need independent training and holdout recordings")
+    # Scan all cache entries before the expensive job, not merely a random
+    # minibatch. Bounded slices keep the working set small.
+    seen=set()
+    for row in manifest["entries"]:
+        name=row["file"]
+        path=(cache/name).resolve()
+        if cache not in path.parents or name in seen:raise ValueError("Invalid or duplicate PCM cache path "+name)
+        seen.add(name)
+        x=np.load(path,mmap_mode="r",allow_pickle=False)
+        if x.dtype!=np.float32 or x.shape!=(2,row["frames"]):raise ValueError("Invalid PCM geometry "+name)
+        for i in range(0,x.shape[-1],48000*30):
+            if not np.isfinite(x[:,i:i+48000*30]).all():raise ValueError("Nonfinite PCM "+name)
+        del x
+    print(f"Verified {len(seen)} PCM chunks at 48 kHz",flush=True)
     output.mkdir(parents=True,exist_ok=True)
     free=shutil.disk_usage(output).free
     if free<8*2**30:p.error("Need at least 8 GiB free for the full model test and temporary checkpoint copies")
