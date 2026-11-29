@@ -379,3 +379,29 @@ The fidelity-v2 objective already includes 1/2/5/10 ms peak, energy and attack s
 
 
 Further user observation: in original Audacity recordings, individual spikes can be about 0.3 ms (approximately 14–15 samples at 48 kHz), with 1, 2 and 5 ms events more common. Some peaks are strongly one-sided (e.g. positive), superimposed on otherwise ordinary quiet waveforms. This is a reported observation, not a corpus-wide measurement. Preserve signed positive/negative peak excursions separately, local peak-to-RMS ratio, event width at relative amplitude thresholds, polarity/asymmetry, sample-scale attack slope, inter-ear timing and co-occurrence. Absolute-peak pooling and magnitude-only spectra cannot uniquely distinguish a pulse from its polarity inversion or a symmetric ringing approximation. Compare genuine transient statistics to aligned source recordings, including possible microphone/contact artifacts; do not impose positive skew globally, force channel symmetry, or synthesize arbitrary impulses. Use matched native-rate excerpts and distinguish source-referenced peak retention from perceptual evidence. Keep current capacity test unchanged.
+
+
+## Dual-rate native 48 kHz microtransient codec (opt-in fidelity-v3)
+
+The full 128-dimensional 46.875 Hz RAVE-derived main path is retained. A separate signed sample-domain polyphase encoder produces 16 posterior coordinates per 64 samples (750 Hz); the fast coordinates are packed chronologically into the existing slow-frame cache API, yielding 384 coordinates per 1024-sample frame. A learned overlapping sample-domain residual renderer receives both slow and fast latents. There is no raw waveform skip or fixed artificial impulse generator; no global polarity/left-right preference is imposed. The residual is summed without a new output limiter. Native float WAVs and normal inference clipping safeguards for browser previews remain distinct. All existing fidelity-v2 terms remain; fidelity-v3 adds signed extrema and energy-to-peak width proxy at 0.125/0.25/0.5/1/2/5 ms, target-event-normalized signed waveform and slope supervision. The separate event weighting prevents a small number of strong sparse events from being diluted by the many quiet samples. No high-frequency bands are removed.
+
+```sh
+python preflight48.py pcm48-test runs/preflight48-micro --batch 2 --transient-dim 16 --transient-stride 64 --phase2
+python asmr.py capacity-test pcm48-test runs/capacity48-micro --transient-dim 16 --transient-stride 64 --minutes 180 --every 2000
+```
+
+This retains exactly the previous default fixed excerpts for comparison. If those excerpts have insufficient observed pulses, use the source-selected challenge, which ranks actual candidate centers by detected sub-half-millisecond events and preserves recording diversity:
+
+```sh
+python asmr.py capacity-test pcm48-test runs/capacity48-micro-challenge --transient-dim 16 --transient-stride 64 --transient-challenge --score-seconds 3 --minutes 60 --every 2000
+```
+
+For a strictly matched challenge baseline, run the same challenge flags and seed without `--transient-dim` (fidelity-v2). Capacity reports now include independently per ear: sparse reference/reconstructed event counts, missing and extra events, signed polarity agreement, half-height width, amplitude and timing errors. Detection uses a local 20 ms RMS/absolute source-relative floor, 1 ms event separation, and a 0.25 ms matching tolerance. These are diagnostics, not claims about perceptual causality. Old snapshots are unchanged. Synthetic regressions cover 14-sample positive and negative pulses, phase inversion, smearing, fast-path gradients, packing order, checkpoint reload and decode overlap. The isolated new branch and loss were tested on CPU with a mock slow trunk; the exact complete CUDA pipeline is not independently verified.
+
+Only after convincing real-data capacity and held-out tests:
+
+```sh
+python asmr.py train-codec pcm48 runs/fidelity48-micro.pt --architecture hq --fidelity --transient-dim 16 --transient-stride 64 --structure-only --batch 2 --every 5000 --validation-minutes 30
+```
+
+Resume and stochastic-stage forks inherit saved transient geometry unless explicitly overridden. Existing models and training runs remain unchanged. New codec weights cannot resume old nontransient checkpoints. Packed latents can use the existing cache format and continuous prior interfaces; an explicit multi-rate generative prior is still desirable for accurately sampling sparse events, and no existing 12 kHz prior is compatible with the new codec. No guarantee of final perceptual fidelity until testing. 
