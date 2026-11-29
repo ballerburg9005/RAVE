@@ -157,7 +157,7 @@ class HQDecoder(nn.Module):
 class HQCodec(nn.Module):
     def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy",signal_path="legacy",fidelity=False,latent_rate_multiplier=1):
         super().__init__()
-        if loss_profile not in ("legacy","physical","fidelity","rave"):raise ValueError("Unknown loss profile")
+        if loss_profile not in ("legacy","physical","fidelity","fidelity-v2","rave"):raise ValueError("Unknown loss profile")
         if signal_path not in ("legacy","scaled","full"):raise ValueError("Unknown signal path")
         self.signal_path=signal_path
         self.fidelity=fidelity
@@ -227,8 +227,10 @@ class HQAudioLoss(nn.Module):
         super().__init__()
         self.sr=ae.sr;self.margin=ae.valid_margin;self.pqmf=PQMF()
         self.profile=ae.loss_profile
-        self.scales=[n*ae.sr//12000 for n in ((64,128,256,512,1024,2048) if self.profile=="fidelity" else (128,256,512,1024))]
-        self.sub_scales=[n*ae.sr//12000 for n in (8,16,32,64,128)] if self.profile=="fidelity" else ([n*ae.sr//12000 for n in (32,64)] if self.profile=="physical" else [32,64])
+        self.fine=self.profile in ("fidelity","fidelity-v2")
+        self.robust=self.profile=="fidelity-v2"
+        self.scales=[n*ae.sr//12000 for n in ((64,128,256,512,1024,2048) if self.fine else (128,256,512,1024))]
+        self.sub_scales=[n*ae.sr//12000 for n in (8,16,32,64,128)] if self.fine else ([n*ae.sr//12000 for n in (32,64)] if self.profile=="physical" else [32,64])
         if self.profile=="rave":self.scales=self.sub_scales=[128,256,512,1024,2048]
         for n in sorted(set(self.scales+self.sub_scales)):
             self.register_buffer(f"w{n}",torch.hann_window(n))
@@ -243,9 +245,36 @@ class HQAudioLoss(nn.Module):
         dims=tuple(range(2,a.ndim))
         return ((a-b).abs().mean(dims)/(a.abs().mean(dims).detach()+floor)).mean()
     def spectral_distance(self,a,b,floor):
-        if self.profile!="fidelity":return self.balanced(a,b,floor)
+        if not self.fine:return self.balanced(a,b,floor)
         dims=tuple(range(2,a.ndim))
         return ((a-b).square().mean(dims)/(a.square().mean(dims).detach()+floor**2)).mean()
+    def robust_spectral_distance(self,a,b,reference_rms):
+        # A common per-recording floor prevents nearly empty regions or a
+        # quiet stereo side/subband from dominating all audible signal.
+        # The pseudo-Huber form is quadratic near a match and linear for
+        # large errors. No band is discarded, even when the target is zero.
+        dims=tuple(range(2,a.ndim))
+        floor=(.03*reference_rms).clamp_min(1e-5)
+        ratio=(a-b).square().mean(dims)/(a.square().mean(dims).detach()+floor.square())
+        return (torch.sqrt(1+ratio)-1).mean()
+    def robust_log_distance(self,a,b,reference_rms):
+        floor=(.003*reference_rms).clamp_min(1e-6)[...,None,None]
+        return (torch.log1p(a/floor)-torch.log1p(b/floor)).abs().mean()
+    def amplitude_distance(self,x,y):
+        # Preserve the actual amplitude of attacks and sustained events,
+        # independently of weak-band ratios. Normalize per recording, not
+        # per window/channel, and use the same scale for both ears.
+        scale=x.square().mean((1,2),keepdim=True).detach().clamp_min(1e-8).sqrt()
+        total=x.new_zeros(())
+        for ms in (1,2,5,10,40):
+            k=max(1,round(self.sr*ms/1000))
+            if x.shape[-1]<k:continue
+            peak_a=F.max_pool1d(x.abs(),k,k);peak_b=F.max_pool1d(y.abs(),k,k)
+            rms_a=(F.avg_pool1d(x.square(),k,k)+1e-12).sqrt()
+            rms_b=(F.avg_pool1d(y.square(),k,k)+1e-12).sqrt()
+            total+=((peak_a-peak_b).abs().mean((1,2),keepdim=True)/scale).mean()/10
+            total+=((rms_a-rms_b).abs().mean((1,2),keepdim=True)/scale).mean()/10
+        return total
     def rave_reference(self,x,y):
         # Upstream v2 relative squared and log magnitude, fullband and PQMF.
         total=x.new_zeros(())
@@ -276,7 +305,7 @@ class HQAudioLoss(nn.Module):
         with torch.autocast(device_type=x.device.type,enabled=False):
             x,y=self.crop(x.float()),self.crop(y.float())
             if self.profile=="rave":return self.rave_reference(x,y)
-            floor=1e-6 if self.profile=="fidelity" else 1e-4
+            floor=1e-6 if self.fine else 1e-4
             def views(v):
                 l,r=v.unbind(1)
                 return torch.stack([l,r,(l+r)*.5,(l-r)*.5],1)
@@ -288,9 +317,18 @@ class HQAudioLoss(nn.Module):
                 p,q=u.abs(),v.abs()
                 # Equal contribution of four frequency regions and each
                 # example/view; absolute floor bounds near-silent gradients.
-                for aa,bb in zip(torch.tensor_split(p,4,dim=2),torch.tensor_split(q,4,dim=2)):
-                    spectral+=self.spectral_distance(aa,bb,floor)/4
-                spectral+=(torch.log1p(p/floor)-torch.log1p(q/floor)).abs().mean()*(1. if self.profile=="fidelity" else .5)
+                if self.robust:
+                    scale=p.square().mean((1,2,3)).detach().sqrt()[:,None]
+                    for aa,bb in zip(torch.tensor_split(p,4,dim=2),torch.tensor_split(q,4,dim=2)):
+                        spectral+=self.robust_spectral_distance(aa,bb,scale)/4
+                    # Global spectral term prevents small bands from crowding
+                    # out the total energy of strong audible components.
+                    spectral+=self.robust_spectral_distance(p.flatten(1,2)[:,None],q.flatten(1,2)[:,None],scale)
+                    spectral+=self.robust_log_distance(p,q,scale)
+                else:
+                    for aa,bb in zip(torch.tensor_split(p,4,dim=2),torch.tensor_split(q,4,dim=2)):
+                        spectral+=self.spectral_distance(aa,bb,floor)/4
+                    spectral+=(torch.log1p(p/floor)-torch.log1p(q/floor)).abs().mean()*(1. if self.fine else .5)
                 def cov(z):
                     l,r=z[:,0],z[:,1]
                     def smooth(v):
@@ -311,8 +349,12 @@ class HQAudioLoss(nn.Module):
             sub=0.
             for n in self.sub_scales:
                 u,v=self.spec(aa,n).abs(),self.spec(bb,n).abs()
-                sub_floor=1e-6 if self.profile=="fidelity" else 3e-5
-                sub+=(self.spectral_distance(u,v,sub_floor)+(1. if self.profile=="fidelity" else .5)*(torch.log1p(u/sub_floor)-torch.log1p(v/sub_floor)).abs().mean())/len(self.sub_scales)
+                sub_floor=1e-6 if self.fine else 3e-5
+                if self.robust:
+                    scale=u.square().mean((1,2,3)).detach().sqrt()[:,None]
+                    sub+=(self.robust_spectral_distance(u,v,scale)+self.robust_log_distance(u,v,scale))/len(self.sub_scales)
+                else:
+                    sub+=(self.spectral_distance(u,v,sub_floor)+(1. if self.fine else .5)*(torch.log1p(u/sub_floor)-torch.log1p(v/sub_floor)).abs().mean())/len(self.sub_scales)
             env=0.
             for ms in (10,40):
                 k=min(x.shape[-1],max(2,round(self.sr*ms/1000)))
@@ -321,10 +363,14 @@ class HQAudioLoss(nn.Module):
                 env+=(torch.log(p+1e-8)-torch.log(q+1e-8)).abs().mean()*.25
             total=.15*waveform+spectral+.5*sub+.3*coherence+.2*env
             self.last={k:v.detach() for k,v in dict(waveform=waveform,spectral=spectral,subband=sub,coherence=coherence,envelope=env).items()}
-            if self.profile=="fidelity":
+            if self.fine:
                 peak,energy,attack=self.transient_loss(x,y,aa,bb)
                 total=total+.35*peak+.35*energy+.25*attack+.5*sub
                 self.last.update(peak=peak.detach(),short_energy=energy.detach(),attack=attack.detach())
+            if self.robust:
+                amplitude=self.amplitude_distance(x,y)
+                total=total+amplitude
+                self.last["absolute_event_amplitude"]=amplitude.detach()
             return total
 
 def augment_stereo(x,y):
