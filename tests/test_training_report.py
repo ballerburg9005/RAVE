@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from training_report import history, thin, audio_snapshot, push_tree, corpus_summary
+from training_report import history, thin, audio_snapshot, push_tree, corpus_summary, encode_report
 
 class ReportTests(unittest.TestCase):
     def test_numeric_allowlist(self):
@@ -14,6 +14,23 @@ class ReportTests(unittest.TestCase):
             p.write_text('{"step":1,"loss":0.5,"source":"/home/secret","val":NaN}\n{"step":2,"val":0.4}\n{"step":')
             self.assertEqual(history(p),[{"step":1,"loss":.5},{"step":2,"val":.4}])
         self.assertEqual(thin(list(range(1000)),3),[0,500,999])
+
+    def test_report_compaction_retains_current_capacity_metrics(self):
+        rows=[{"step":i,"clips":[{"microtransient":[{"reference_events":7,"matched_events":i%7}],
+                                   "metrics":{"bands":[{"difference_db":float(j)} for j in range(40)]}}]} for i in range(100)]
+        report={"runs":{"old":{"history":[{"step":i,"loss":float(i)} for i in range(300)],
+                               "tensorboard":{"train/loss":[[i,float(i)] for i in range(300)]}}},
+                "evaluations":{"capacity48-micro":{"snapshots":rows},
+                               "capacity48-v2-long":{"snapshots":rows}}}
+        self.assertEqual(json.loads(encode_report(report)),report)
+        result=json.loads(encode_report(report,limit=16000))
+        self.assertIn("report_compaction",result)
+        for name in report["evaluations"]:
+            kept=result["evaluations"][name]["snapshots"]
+            self.assertEqual(kept[0],rows[0])
+            self.assertEqual(kept[-1],rows[-1])
+        self.assertEqual(result["runs"]["old"]["history"][-1]["step"],299)
+        self.assertEqual(len(report["evaluations"]["capacity48-micro"]["snapshots"]),100)
 
     def test_corpus_summary(self):
         with tempfile.TemporaryDirectory() as d:

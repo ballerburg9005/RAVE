@@ -238,12 +238,41 @@ def snapshot(root):
     return {"schema":4,"validation_cohorts":cohorts,"codec_audits":audits,"corpus":corpus_summary(root),"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "code_commit":git("rev-parse","HEAD"),"runs":result}
 
+def encode_report(report, limit=8*1024*1024):
+    """Compact numeric JSON; thin historical series only if the byte cap demands it.
+    Keep the first and latest snapshot of every capacity test, including all
+    per-clip acoustic and microtransient measurements in retained snapshots.
+    Never alter local reports or delete current evaluations to fit the cap.
+    """
+    def encode(v):
+        return (json.dumps(v,separators=(",",":"),allow_nan=False)+"\n").encode()
+    raw=encode(report)
+    if len(raw)<=limit:return raw
+    # Copy just the mutable containers, not the possibly huge metric trees.
+    compact=dict(report)
+    compact["runs"]={name:dict(run,tensorboard=dict(run.get("tensorboard",{})))
+                     for name,run in report.get("runs",{}).items()}
+    compact["evaluations"]={name:dict(ev) for name,ev in report.get("evaluations",{}).items()}
+    for points,snapshots in ((150,32),(75,16),(32,8),(12,4),(2,2)):
+        for run in compact["runs"].values():
+            if "history" in run:run["history"]=thin(run["history"],points)
+            run["tensorboard"]={k:thin(v,points) for k,v in run["tensorboard"].items()}
+        for ev in compact["evaluations"].values():
+            if isinstance(ev.get("snapshots"),list):ev["snapshots"]=thin(ev["snapshots"],snapshots)
+        compact["report_compaction"]={"max_history_points":points,"max_capacity_snapshots":snapshots}
+        raw=encode(compact)
+        if len(raw)<=limit:
+            print(f"Report compacted: at most {points} history points and {snapshots} capacity snapshots per series; first/latest retained",flush=True)
+            return raw
+    raise ValueError("Report exceeds size cap even after thinning histories; latest evaluations retained locally")
+
+
 def publish(remote="origin",metrics_only=False):
     root=Path(git("rev-parse","--show-toplevel"))
     if remote!="origin":
         raise ValueError("Training reports are enabled for origin only")
     report=snapshot(root)
-    if not report["runs"]:
+    if not report["runs"] and not report["evaluations"]:
         print("Training report: no metrics yet; skipping.",file=sys.stderr)
         return
     audio_enabled=git("config","--bool","--get","asmr.publicAudio")=="true" if subprocess.run(["git","config","--get","asmr.publicAudio"],capture_output=True).returncode==0 else False
@@ -255,8 +284,7 @@ def publish(remote="origin",metrics_only=False):
             files["analysis.json"]=(json.dumps(details,allow_nan=False,indent=2)+"\n").encode()
             push_tree(remote,AUDIO_BRANCH,files,replace=True)
             print(f"Public audio: {len(details)} pairs; {sum(map(len,files.values()))//1024} KiB",flush=True)
-    raw=(json.dumps(report,indent=2,allow_nan=False)+"\n").encode()
-    if len(raw)>8*1024*1024: raise ValueError("Report exceeds 8 MiB; refusing upload")
+    raw=encode_report(report)
     print(f"Uploading numeric report ({len(raw)//1024} KiB)",flush=True)
     push_tree(remote,BRANCH,{"report.json":raw})
     print(f"Training report published: {len(report['runs'])} runs ({len(raw)//1024} KiB)",flush=True)
