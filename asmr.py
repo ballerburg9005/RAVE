@@ -884,6 +884,8 @@ def train_codec(a):
             print(f"Validation and preview took {overhead:.2f}s; cumulative overhead {100*validation_seconds/max(last_save-start,1e-6):.1f}%",flush=True)
     checkpoint()
     monitor.close()
+    from training_report import auto_publish
+    auto_publish(force=True)
     signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
 
@@ -1065,6 +1067,8 @@ def refine_codec(a):
         checkpoint()
     finally:
         monitor.close()
+    from training_report import auto_publish
+    auto_publish(force=True)
         signal.signal(signal.SIGINT,previous)
     print(f"Saved refinement checkpoint {a.checkpoint} at step {step}; compare with original codec before using",flush=True)
 
@@ -1414,6 +1418,8 @@ def train(a):
             last_save=time.monotonic()
     checkpoint()
     monitor.close()
+    from training_report import auto_publish
+    auto_publish(force=True)
     signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
 
