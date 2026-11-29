@@ -401,3 +401,18 @@ python asmr.py train-codec pcm48 runs/fidelity48-micro.pt --architecture hq --fi
 ```
 
 Resume and stochastic-stage forks inherit saved transient geometry unless explicitly overridden. Existing models and training runs remain unchanged. New codec weights cannot resume old nontransient checkpoints. Packed latents can use the existing cache format and continuous prior interfaces; an explicit multi-rate generative prior is still desirable for accurately sampling sparse events, and no existing 12 kHz prior is compatible with the new codec. No guarantee of final perceptual fidelity until testing. 
+
+
+## Optional manually curated noise-floor examples (review only)
+
+The owner proposes a separately supervised learned additive noise component, with an adjustable decoder gain, not a denoising pipeline. Preserve breathing and quiet ASMR as signal. Before modifying the codec, collect background-only examples from multiple recording environments.
+
+```sh
+python noise_floor.py pcm48 noise-review.wav
+```
+
+This CPU-only helper scans all original recording identities in the native cache and selects one relatively quiet, stationary six-second excerpt per recording by default. It writes one stereo 48 kHz float WAV with four seconds of exact digital silence between excerpts. Optional Audacity labels (`noise-review.labels.txt`) and a JSON manifest record source and timestamps. Alternatively pass the original media directory instead of the cache; that decodes stereo media directly. No filtering, gain normalization, spectral subtraction or noise reduction occurs. Digital silence and near-silent padding are excluded from selection. Candidate ranking is heuristic; quiet breathing, movement and real ASMR can still be present. Manually reject those excerpts. Do not ingest the review reel or separators as noise training data. Export only approved excerpts at their original levels, outside the ASMR corpus. The codec and running tests are unaffected.
+
+```sh
+python noise_floor.py pcm48 noise-review-extra.wav --seconds 8 --gap 5 --per-file 2
+```

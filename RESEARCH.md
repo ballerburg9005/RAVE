@@ -185,3 +185,8 @@ Provide interpretable numeric reports for remote review, including band/temporal
 - Eventually integrate state-aware feedback and optional controllable texture layers.
 
 These priorities are proposed engineering responses to the observations above, not claims that a particular architecture has already solved ASMR generation.
+
+
+## 10. Optional learned recording-noise component (owner proposal)
+
+The owner explicitly rejects conventional denoising of real audio. The proposal is to manually curate genuine background-only excerpts (AC, static, hiss) while excluding breathing, quiet friction and other wanted activity, then learn a separate additive noise representation. At full noise gain the decoder should reconstruct the original mixture faithfully; a slider should scale only the learned nuisance component. A high-quality isolated-noise set is useful supervision but does not make separation identifiable from mixed recordings alone. A future controlled synthetic-addition experiment can constrain branch leakage without modifying the actual source corpus. Preserve the complete existing codec capacity and treat this as optional, after fidelity gates. No removal pipeline or branch has been implemented. The new review-reel helper is solely a curation aid; see [TRAINING.md](TRAINING.md#optional-manually-curated-noise-floor-examples-review-only).
