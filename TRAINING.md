@@ -558,3 +558,24 @@ The reviewer should inspect the `training-report` branch, especially
 weights, source PCM, audio files or original recording names.
 A missing or stale report is not evidence of failed training.
 Disable automatic publishing with `git config --local asmr.autoReport false`.
+
+
+## Slow-decoder grid modulation probe
+
+The deterministic dual-rate codec can optionally use an additional
+reference-relative stride loss, `--grid-weight`. It penalizes excess
+phase-locked first-difference power variation on the slow and combined
+waveforms, with no inference filter or model geometry change.
+It is not a guarantee of artifact-free synthesis. Compare waveform
+accuracy, spectrum, spatial cues and matched listening previews, not
+just the grid statistic.
+
+```bash
+python asmr.py train-codec pcm48-test runs/micro-grid.pt --init-from runs/micro-generalization.pt --architecture hq --structure-only --seconds 6 --batch 2 --phase-weight 2 --grid-weight 4 --steps 1000 --every 1000 && python training_report.py --publish --metrics-only
+```
+
+This uses the same starting checkpoint and step count as the phase-only
+and original-loss control forks. Grid weight 4 is exploratory, not tuned.
+Original validation loss is unchanged. The grid weight is saved in the
+checkpoint and restored on resume. The penalty can be zero even when
+reconstruction is inaccurate, so retain all other fidelity objectives.
