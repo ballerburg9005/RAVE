@@ -308,3 +308,20 @@ python training_report.py --publish --metrics-only
 ```
 
 The scalar reader now skips large non-scalar TFRecord payloads emitted by our own monitor, retains resume purge markers and reports per-run timings. It is specialized to this repository's individual small scalar events, not a general-purpose TensorBoard parser. Metrics-only skips opted-in public audio diagnostics for that invocation without changing the stored preference or deleting previously uploaded audio. Normal `--publish` keeps that preference, reports audio-analysis progress and reuses unchanged audio pair diagnostics from a local cache. Capacity-test snapshots and hierarchy losses are included in the numeric report. No weights or corpus files are published.
+
+
+## Fidelity-v2 normalization (fresh fidelity runs)
+
+The first native 48 kHz capacity test showed a dramatic reduction of the old objective while real transients and strong frequency regions remained suppressed. In particular the sources had very little energy above the Opus cutoff. The old independent per-band relative squared error could heavily penalize tiny leakage there. New fidelity runs default to `--loss-profile fidelity-v2`: a per-recording common scale sets a relative floor, large relative squared errors use a pseudo-Huber form, fullband global magnitude supervision complements the bandwise loss, and 1–40 ms peak/RMS amplitude supervision preserves strong and quiet attacks using a common stereo scale. All old frequency resolutions, PQMF supervision, log magnitude, coherence and transient terms remain. Old checkpoints keep their recorded loss profile; `--loss-profile fidelity` explicitly selects the historical objective for comparisons. Do not compare raw objectives across profiles.
+
+Repeat the same fixed-seed capacity test before committing days:
+
+```sh
+python asmr.py capacity-test pcm48-test runs/capacity48-v2 --steps 1000 --every 250
+```
+
+Compare RMS, peak, band error, transient retention and actual same-rate WAVs against the old capacity run. A better loss formulation is not proof of convergence or audio fidelity. Do not start production training until this gate is convincing.
+
+## Research direction: autoregressive structure + continuous acoustic flow
+
+The PCA hierarchy proves that the detail model uses a coarse representation, not that PCA learns action identity or multi-minute intention. The next experiment should learn predictive representations across multiple time scales, train a causal next-event model (discrete learned tokens or a continuous conditional distribution with a small flow head), and condition the existing full-resolution acoustic flow on that generated plan. Train on contiguous recording windows, evaluate long-history ablations beyond immediate acoustic continuity, and distinguish action consistency from low-level latent autocorrelation. A session planner should explicitly retain history beyond 60 seconds; avoid quantizing the waveform codec or replacing stochastic generation with deterministic next-latent MSE. This is a proposed next architecture, not yet implemented.
