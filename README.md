@@ -338,3 +338,17 @@ python autoregressive_prior.py generate runs/ar12.pt ar12-seed20.wav --hierarchy
 ```
 
 The continuous flow head samples one new event at a time, rather than averaging possible next events. The planner preserves history up to its trained context and generates the full sequence before the detail flow renders overlapping windows. The generated plan is saved alongside waveform and latent files. `--temperature` changes the starting noise scale for the event head (1 is the trained distribution; other values are experiments). Checkpoint hashes bind the planner to the exact frozen hierarchy and codec. Resume uses identical training arguments plus `--resume`. Evaluation compares correct and reversed older history with identical recent 3/10/30/60/100-second prefixes and matched noise. This is a test of historical dependence, not proof of long-term semantic understanding. Regression tests check causal isolation, deterministic sampling, plan retention and contiguous data loading. A nonlinear predictive event tokenizer, robust history ablations over more target positions, and an independent learned session-level representation remain future experiments.
+
+
+### Expanded planner and long native-rate capacity gate
+
+Fresh autoregressive runs now default to width 512, 12 causal layers, and stochastic future-event forecasts as well as future mean/RMS summaries. At the existing rank 64 and six-minute context this is about 46.5M parameters. High-noise training draws emphasize the use of past context; the multi-horizon objective samples valid causal positions and predicts actual distant event vectors. `--no-forecast` is an ablation, not the default. Long-history evaluation now averages four held-out positions and permutes older blocks while leaving the recent suffix intact. Previews default to 120s (`--preview-seconds`), and generation pads the plan to complete acoustic windows before trimming the output. The frozen PCA basis and detail flow are unchanged; this does not implement a nonlinear event tokenizer yet.
+
+Before a multi-day 48 kHz run, repeat the short native-rate preflight under fidelity-v2 in a fresh directory, then use the exact same fixed real excerpts for an extended overfit test:
+
+```sh
+python preflight48.py pcm48-test runs/preflight48-v2 --batch 2
+python asmr.py capacity-test pcm48-test runs/capacity48-v2-long --minutes 180 --every 2000
+```
+
+The capacity test now accepts wall-time budgets and/or absolute step caps, logs measured throughput, writes matched previews and report snapshots at step milestones or every five minutes, and saves a diagnostic model/optimizer/RNG state atomically for resume. `--resume` requires identical model, crop, seed, batch and objective settings; `--minutes` is the budget for the current invocation. This state is not a production codec checkpoint. Stop early if matched transients, waveform SNR, active band energy and stereo structure stagnate despite a falling objective. Compare actual audio, never raw objectives between profiles. If it cannot fit a few familiar examples, do not spend a week on generalization. If it can, follow with a bounded held-out production-trainer pilot before committing days; no test can guarantee final perceptual quality.
