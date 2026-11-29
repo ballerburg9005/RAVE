@@ -771,6 +771,37 @@ class Tests(unittest.TestCase):
             self.assertTrue((root/"out.feedback.jsonl").exists())
 
 
+    def test_causal_event_planner(self):
+        from autoregressive_prior import Planner,render_detail,ContiguousWindows
+        from hierarchical_prior import Hierarchy
+        torch.manual_seed(123)
+        m=Planner(rank=4,width=64,layers=2,horizons=[1,3,5])
+        x=torch.randn(2,12,4)
+        changed=x.clone();changed[:,6:]+=10
+        # The state predicting token six must not see token six or later.
+        self.assertTrue(torch.allclose(m.states(x[:,:-1])[:,:7],m.states(changed[:,:-1])[:,:7],atol=2e-6))
+        loss,future=m.loss(x)
+        (loss+future).backward()
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None))
+        p=m.eval().plan(11,6,2,42,"cpu")
+        self.assertEqual(tuple(p.shape),(11,4))
+        self.assertTrue(torch.equal(p,m.plan(11,6,2,42,"cpu")))
+        h=Hierarchy(dict(block=8,dim=8,rank=4,width=32,layers=1)).eval()
+        with torch.no_grad():h.basis.copy_(torch.linalg.qr(torch.randn(64,4)).Q)
+        z=render_detail(h,p,6,2,2,11)
+        self.assertEqual(tuple(z.shape),(88,8))
+        self.assertTrue(torch.isfinite(z).all())
+        self.assertTrue(torch.allclose(h.split(z[None])[0][0],p,atol=2e-5))
+        with tempfile.TemporaryDirectory() as d:
+            rows=[]
+            for i,start in enumerate((0,17,80)):
+                np.save(Path(d)/f"{i}.npy",np.full((2,4),i,dtype=np.float16))
+                rows.append(dict(source="one",offset_samples=start,frames=4,file=f"{i}.npy"))
+            sampler=ContiguousWindows(d,rows,6,42,4)
+            self.assertEqual(len(sampler.segments),1)
+            crop=sampler.window(sampler.segments[0],1)
+            self.assertEqual(crop[:,0].tolist(),[0.,0.,0.,1.,1.,1.])
+
     def test_hierarchical_projection_and_flow(self):
         from hierarchical_prior import Hierarchy
         torch.manual_seed(17)
