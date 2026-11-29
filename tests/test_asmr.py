@@ -725,4 +725,32 @@ class Tests(unittest.TestCase):
             run("mark",root/"out.wav",.5)
             self.assertTrue((root/"out.feedback.jsonl").exists())
 
+
+    def test_hierarchical_projection_and_flow(self):
+        from hierarchical_prior import Hierarchy
+        torch.manual_seed(17)
+        model=Hierarchy(dict(block=8,dim=8,rank=4,width=32,layers=1))
+        with torch.no_grad():
+            basis=torch.linalg.qr(torch.randn(64,4)).Q
+            model.basis.copy_(basis)
+            model.center.copy_(torch.randn(64)*.1)
+            model.scale.copy_(torch.rand(4)+.5)
+        x=torch.randn(2,32,8)
+        c,r=model.split(x)
+        self.assertTrue(torch.allclose(model.guide(c)+r,x,atol=2e-5))
+        self.assertLess(float((model.flatten(r)@model.basis).abs().max()),2e-5)
+        a,b=model.loss(x)
+        (a+b).backward()
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None))
+        prefix=x[0,:8]
+        y=model.eval().sample(32,2,42,"cpu",prefix)
+        self.assertTrue(torch.equal(y[:8],prefix))
+        z=model.session(32,64,8,2,42,"cpu")
+        self.assertEqual(tuple(z.shape),(64,8))
+        self.assertTrue(torch.isfinite(z).all())
+        from prior_utils import EMA
+        ema=EMA(model)
+        ema.update(model,1)
+        self.assertTrue(torch.equal(ema.model.basis,model.basis))
+
 if __name__=="__main__": unittest.main()
