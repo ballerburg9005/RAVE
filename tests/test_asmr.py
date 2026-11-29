@@ -160,6 +160,30 @@ class Tests(unittest.TestCase):
         self.assertGreater(q["fullband/2ms"]["peak_count"][0],0)
         self.assertAlmostEqual(q["fullband/2ms"]["energy_error_db"][0],6.02,places=1)
 
+    def test_fidelity_v2_prefer_signal_to_silence(self):
+        from hq_codec import HQCodec,HQAudioLoss
+        model=HQCodec(sr=48000,width=4,dim=8,depth=1,loss_profile="fidelity-v2")
+        lossfn=HQAudioLoss(model)
+        t=torch.arange(16384,dtype=torch.float32)/48000
+        # Realistic bandwidth-limited quiet signal + faint upper-band detail.
+        x=(.03*torch.sin(2*torch.pi*700*t)+.0003*torch.sin(2*torch.pi*9500*t))[None,None].repeat(1,2,1)
+        x[:,1]*=.7
+        y=(x+.0001*torch.sin(2*torch.pi*18000*t)).detach().requires_grad_()
+        loss=lossfn(x,y)
+        silent=lossfn(x,torch.zeros_like(x))
+        self.assertLess(float(loss.detach()),float(silent))
+        self.assertLess(float(lossfn(x,x)),1e-5)
+        loss.backward()
+        self.assertTrue(torch.isfinite(y.grad).all())
+        self.assertGreater(float(y.grad.abs().sum()),0.)
+        self.assertGreater(float(lossfn.amplitude_distance(x,torch.zeros_like(x))),0.)
+        self.assertLess(float(lossfn.amplitude_distance(x,x)),1e-6)
+        # In a near-empty band, a finite leak should no longer generate a
+        # disproportionate squared-ratio objective.
+        a=torch.zeros(1,1,8,8);b=torch.full_like(a,.001)
+        self.assertLess(float(lossfn.robust_spectral_distance(a,b,torch.tensor([[.01]]))),5.)
+        self.assertGreater(float(lossfn.robust_spectral_distance(a,b,torch.tensor([[.01]]))),0.)
+
     def test_fidelity_codec_geometry_and_loss(self):
         from hq_codec import HQCodec,HQAudioLoss,DilatedResidual
         from asmr import codec_config
@@ -167,6 +191,7 @@ class Tests(unittest.TestCase):
         cfg=codec_config(SimpleNamespace(architecture="hq",width=None,dim=None,depth=None,upsample=None,
             noise_coherence="complex",loss_profile=None,signal_path=None,fidelity=True,latent_rate_multiplier=None),48000)
         self.assertEqual((cfg["width"],cfg["dim"],cfg["upsample"],cfg["signal_path"],cfg["latent_rate_multiplier"]),(96,128,"transpose","full",2))
+        self.assertEqual(cfg["loss_profile"],"fidelity-v2")
         from refinement import HQCritic
         d=HQCritic(4,12000,True)
         self.assertEqual(len(d(torch.randn(1,2,4096)*.02)),13)
