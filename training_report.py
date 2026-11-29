@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import struct
+import time
 
 BRANCH = "refs/heads/training-report"
 MAX_RUNS = 24
@@ -21,9 +23,10 @@ MAX_PAIRS = 3
 SCALARS = {
     "step","recon","kl","val","loss","elapsed_seconds","steps_per_second",
     "peak_vram_gib","spatial_val","discriminator","adversarial","feature_matching","lr",
+    "coarse_val","detail_val","shuffled_guide_val","guide_gain",
 }
 PREFIXES = ("train/","validation/","performance/","spatial/","diverse_validation/",
-            "flow_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/","audit/","fixed_panel_validation/")
+            "flow_validation/","history_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/","audit/","fixed_panel_validation/")
 
 def git(*args, data=None):
     return subprocess.check_output(["git",*args],input=data).decode().strip()
@@ -47,17 +50,38 @@ def history(path):
     return thin(points)
 
 def tb_scalars(path):
-    if not path.is_dir(): return {}
+    """Read this project's scalar-only events without loading megabytes of WAV.
+    Monitor writes scalar summaries as individual, small TFRecord events.
+    Large events are preview audio or other non-scalar payloads. This fast
+    path is specific to our writer, not a general TensorBoard event parser.
+    """
+    if not path.is_dir():return {}
     try:
-        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
-    except ImportError: return {}
+        from tensorboard.compat.proto.event_pb2 import Event, SessionLog
+    except ImportError:return {}
+    points={}
     try:
-        acc=EventAccumulator(str(path),size_guidance={"scalars":MAX_POINTS,"audio":1,"images":1,"histograms":1,"tensors":1}).Reload()
-        return {tag:thin([[e.step,e.value] for e in acc.Scalars(tag) if number(e.value)])
-                for tag in acc.Tags().get("scalars",[]) if tag.startswith(PREFIXES)}
+        for eventfile in sorted(path.glob("events.out.tfevents.*")):
+            with eventfile.open("rb") as f:
+                end=os.fstat(f.fileno()).st_size
+                while f.tell()+12<=end:
+                    header=f.read(12)
+                    length=struct.unpack("<Q",header[:8])[0]
+                    if length+4>end-f.tell():break  # active writer's partial record
+                    if length>128*1024:
+                        f.seek(length+4,1)
+                        continue
+                    raw=f.read(length);f.seek(4,1)
+                    event=Event.FromString(raw)
+                    if event.HasField("session_log") and event.session_log.status==SessionLog.START:
+                        points={k:[p for p in v if p[0]<event.step] for k,v in points.items()}
+                    for value in event.summary.value:
+                        if value.HasField("simple_value") and value.tag.startswith(PREFIXES) and number(value.simple_value):
+                            points.setdefault(value.tag,[]).append([event.step,value.simple_value])
+        return {k:thin(v) for k,v in points.items()}
     except Exception as e:
-        print("Training report: TensorBoard read incomplete ("+type(e).__name__+"); exporting checkpoint metrics.",file=sys.stderr)
-        return {}
+        print("Training report: scalar event read incomplete ("+type(e).__name__+"); exporting checkpoint metrics.",file=sys.stderr,flush=True)
+        return {k:thin(v) for k,v in points.items()}
 
 
 def read_json(path):
@@ -118,7 +142,7 @@ def audio_snapshot(root):
                     blobs[f"{tag}.{label}.wav"]=buf.getvalue()
                 cost=sum(map(len,blobs.values()))
                 if size+cost>MAX_AUDIO_BYTES: break
-                hop={12000:512,24000:1024,48000:2048}[sr]
+                hop=read_json(folder/"preview-latest.json").get("hop") or {12000:512,24000:1024,48000:2048}[sr]
                 detail=dict(clip=tag,kind=kind,step=step,sample_rate=sr,seconds=len(x)/sr,run=folder.name,
                             uploaded_seconds=min(len(x),max_frames)/sr,metrics=audio_metrics(x,y,sr),diagnostics=diagnose_pair(x,y,sr,hop),event_evidence=event_evidence(x,y,sr))
                 files.update(blobs);size+=cost;details.append(detail)
@@ -178,7 +202,10 @@ def snapshot(root):
         name=log.name.removesuffix(".metrics.jsonl")
         # Do not include source titles, paths, config text, audio, checkpoints,
         # device serials, user names, or any arbitrary text from training logs.
+        start=time.monotonic()
+        print(f"Reading numeric metrics: {name}",flush=True)
         result[name]={"history":history(log),"tensorboard":tb_scalars(runs/"tensorboard"/name)}
+        print(f"  {time.monotonic()-start:.1f}s",flush=True)
     cohorts={}
     for folder in sorted(runs.glob("*-samples"),key=lambda p:p.stat().st_mtime,reverse=True)[:MAX_RUNS]:
         q=read_json(folder/"cohort-latest.json")
@@ -190,11 +217,11 @@ def snapshot(root):
     evaluations={}
     for folder in sorted(runs.glob("*/report.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:8]:
         q=read_json(folder)
-        if "clips" in q: evaluations[folder.parent.name]=numeric_tree(q)
+        if "clips" in q or q.get("kind")=="capacity-overfit-v1": evaluations[folder.parent.name]=numeric_tree(q)
     return {"schema":4,"validation_cohorts":cohorts,"codec_audits":audits,"corpus":corpus_summary(root),"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "code_commit":git("rev-parse","HEAD"),"runs":result}
 
-def publish(remote="origin"):
+def publish(remote="origin",metrics_only=False):
     root=Path(git("rev-parse","--show-toplevel"))
     if remote!="origin":
         raise ValueError("Training reports are enabled for origin only")
@@ -203,7 +230,8 @@ def publish(remote="origin"):
         print("Training report: no metrics yet; skipping.",file=sys.stderr)
         return
     audio_enabled=git("config","--bool","--get","asmr.publicAudio")=="true" if subprocess.run(["git","config","--get","asmr.publicAudio"],capture_output=True).returncode==0 else False
-    if audio_enabled:
+    if audio_enabled and not metrics_only:
+        print("Preparing opted-in public audio diagnostics (use --metrics-only to skip)",flush=True)
         files,details=audio_snapshot(root)
         report["audio_analysis"]=details
         if files:
@@ -212,6 +240,7 @@ def publish(remote="origin"):
             print(f"Public audio: {len(details)} pairs; {sum(map(len,files.values()))//1024} KiB",flush=True)
     raw=(json.dumps(report,indent=2,allow_nan=False)+"\n").encode()
     if len(raw)>8*1024*1024: raise ValueError("Report exceeds 8 MiB; refusing upload")
+    print(f"Uploading numeric report ({len(raw)//1024} KiB)",flush=True)
     push_tree(remote,BRANCH,{"report.json":raw})
     print(f"Training report published: {len(report['runs'])} runs ({len(raw)//1024} KiB)",flush=True)
 
@@ -244,10 +273,12 @@ def main():
     group.add_argument("--publish",action="store_true")
     group.add_argument("--export",type=Path)
     p.add_argument("--public-audio",action="store_true",help="Explicitly allow public preview excerpts on training-audio branch")
+    p.add_argument("--metrics-only",action="store_true",help="Skip public audio analysis/upload for this publish; does not change opt-in settings")
     a=p.parse_args()
+    if a.metrics_only and not a.publish:p.error("--metrics-only requires --publish")
     if a.public_audio and not a.install: p.error("--public-audio requires --install")
     if a.install: install(a.public_audio)
-    elif a.publish: publish()
+    elif a.publish: publish(metrics_only=a.metrics_only)
     else:
         report=snapshot(Path(git("rev-parse","--show-toplevel")))
         a.export.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
