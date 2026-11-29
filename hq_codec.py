@@ -66,17 +66,20 @@ class StereoFilteredNoise(nn.Module):
     Evaluation uses a stateless index-based seed so overlapping decode windows
     share the same excitation at identical absolute positions.
     """
-    def __init__(self,width,sr,bands=16,coherence="real",fidelity=False):
+    def __init__(self,width,sr,bands=16,coherence="real",fidelity=False,slow=False):
         super().__init__()
         if coherence not in ("real","complex"):raise ValueError("Invalid noise coherence")
         self.coherence=coherence;self.controls=4 if coherence=="complex" else 3
-        self.fidelity=fidelity
-        self.bands=bands;self.h=sr//(3000 if fidelity else 1500);self.win=2*self.h;self.bins=self.h+1
+        self.fidelity=fidelity;self.slow=slow
+        self.bands=bands;self.h=sr//(3000 if fidelity and not slow else 1500);self.win=2*self.h;self.bins=self.h+1
+        if fidelity:
+            self.pool=nn.Conv1d(width,width,self.win,stride=self.h,groups=width,bias=False)
+            nn.init.constant_(self.pool.weight,1./self.win)
         self.head=nn.Sequential(conv(width,max(32,width),3,padding=1),
                                 nn.LeakyReLU(.2),nn.Conv1d(max(32,width),self.controls*bands*self.bins,1))
         with torch.no_grad():
             self.head[-1].weight.mul_(.05)
-            self.head[-1].bias[:2*bands*self.bins].fill_(-6. if fidelity else -8.)
+            self.head[-1].bias[:2*bands*self.bins].fill_(-6.5 if fidelity else -8.)
             self.head[-1].bias[2*bands*self.bins:].zero_()
         self.register_buffer("window",torch.hann_window(self.win).sqrt())
     def excitation(self,b,frames,device,offset):
@@ -88,7 +91,7 @@ class StereoFilteredNoise(nn.Module):
         frame=torch.arange(frames,device=device,dtype=torch.int64)+offset//self.h
         stream=torch.arange(b*2*self.bands,device=device,dtype=torch.int64).reshape(b,2,self.bands,1,1)
         pos=torch.arange(self.win,device=device,dtype=torch.int64)
-        x=(frame[None,None,None,:,None]*self.win+pos+stream*1000000007+73421)&0xffffffff
+        x=(frame[None,None,None,:,None]*self.win+pos+stream*1000000007+73421+(17379019 if self.slow else 0))&0xffffffff
         x=((x^(x>>16))*0x45d9f3b)&0xffffffff
         x=((x^(x>>16))*0x45d9f3b)&0xffffffff
         x=x^(x>>16)
@@ -96,7 +99,8 @@ class StereoFilteredNoise(nn.Module):
     def forward(self,x,offset=0):
         b,_,t=x.shape
         if t%self.h:raise ValueError("Noise frame geometry mismatch")
-        pooled=F.avg_pool1d(F.pad(x,(self.h,self.h),mode="replicate"),self.win,self.h)
+        padded=F.pad(x,(self.h,self.h),mode="replicate")
+        pooled=self.pool(padded) if self.fidelity else F.avg_pool1d(padded,self.win,self.h)
         controls=self.head(pooled).float().reshape(b,self.controls,self.bands,self.bins,-1).permute(0,1,2,4,3)
         with torch.autocast(device_type=x.device.type,enabled=False):
             amp=F.softplus(controls[:,:2])
@@ -132,6 +136,7 @@ class HQDecoder(nn.Module):
         self.net=nn.Sequential(*net,nn.LeakyReLU(.2))
         self.wave=conv(c,64,7,padding=3)
         self.noise=StereoFilteredNoise(c,sr,coherence=noise_coherence,fidelity=fidelity)
+        self.noise_long=StereoFilteredNoise(c,sr,coherence=noise_coherence,fidelity=True,slow=True) if fidelity else None
         self.signal_path=signal_path
         if signal_path in ("scaled","full"):
             (initialize_full_residuals if signal_path=="full" else initialize_signal_path)(self.net)
@@ -143,7 +148,11 @@ class HQDecoder(nn.Module):
         h=self.net(z)
         wave,amp=self.wave(h).float().chunk(2,1)
         clean=wave*amp.sigmoid()
-        return torch.tanh(clean+(self.noise(h,offset)*noise_scale if noise and noise_scale>0. else 0.))
+        if noise and noise_scale>0.:
+            excitation=self.noise(h,offset)
+            if self.noise_long is not None:excitation=excitation+self.noise_long(h,offset)
+            clean=clean+excitation*noise_scale
+        return torch.tanh(clean)
 
 class HQCodec(nn.Module):
     def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy",signal_path="legacy",fidelity=False,latent_rate_multiplier=1):

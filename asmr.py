@@ -29,7 +29,7 @@ from prior_utils import EMA, flow_times, validate_flow, temporal_features, valid
 from flow_transformer import FlowTransformer
 from previews import choose_clips
 from acoustic_diagnostics import diagnose_pair
-from codec_audit import quick_probe, latent_oracle, synthetic_suite
+from codec_audit import quick_probe, latent_oracle, synthetic_suite, transient_fingerprint
 from latent_probe import analyze as analyze_latent_readout
 from refinement import MultiScaleCritic, HQCritic, refine_update
 import torch.nn.functional as F
@@ -1469,6 +1469,76 @@ def probe_codec(a):
     print(f"Saved {out/'report.json'}: {report['train_sources']} train / {report['holdout_sources']} held-out sources",flush=True)
 
 
+def capacity_test(a):
+    """Fit a small, fixed set of real training excerpts. Not a validation score."""
+    from hq_codec import RATIOS
+    m,fingerprint=manifest(a.cache,"pcm-v1")
+    torch.manual_seed(a.seed)
+    torch.set_float32_matmul_precision("high")
+    ae=build_codec(codec_config(a,m["sample_rate"])).to(a.device)
+    geometry(ae.sr,ae.hop,ae.dim)
+    # Same sample boundaries for all tested latent rates at this sample rate.
+    alignment=16*math.prod(RATIOS[SR])
+    n=math.ceil(a.seconds*SR/alignment)*alignment
+    score_n=math.floor(a.score_seconds*SR/alignment)*alignment
+    if score_n<alignment or n-score_n<2*ae.valid_margin:
+        raise ValueError("Increase --seconds or reduce --score-seconds to cover valid context")
+    tr,va=split_entries(m["entries"],n,a.seed)
+    selected=choose_clips(a.cache,tr,n,a.clips,a.seed+991)
+    if not selected:raise ValueError("No eligible clips")
+    out=Path(a.output)
+    if out.exists() and any(out.iterdir()):raise ValueError("Use a new capacity-test directory")
+    out.mkdir(parents=True,exist_ok=True)
+    train=torch.from_numpy(np.stack([audio for audio,_ in selected]))
+    lossfn=build_loss(ae)
+    opt=torch.optim.AdamW(ae.parameters(),lr=a.lr)
+    rng=random.Random(a.seed+17)
+    center=slice((n-score_n)//2,(n+score_n)//2)
+    bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
+    if a.device.startswith("cuda"):torch.cuda.reset_peak_memory_stats(a.device)
+    reports=[]
+    @torch.no_grad()
+    def snapshot(step):
+        ae.eval()
+        rows=[]
+        for i,(audio,meta) in enumerate(selected):
+            x=torch.from_numpy(audio[None]).to(a.device)
+            y=ae.decode(ae.encode(x),noise=False)
+            ref=audio[:,center].T
+            rec=y[0,:,center].float().cpu().numpy().T
+            label=f"clip-{i+1:02d}"
+            if step==0:write_audio(out/(label+".reference.wav"),ref)
+            write_audio(out/(label+f".step-{step}.wav"),rec)
+            rows.append(dict(meta,metrics=audio_metrics(ref,rec,SR),
+                transient=transient_fingerprint(ref,rec,SR),objective=float(lossfn(x,y))))
+        reports.append(dict(step=step,clips=rows))
+        atomic_json(out/"report.json",dict(kind="capacity-overfit-v1",cache=fingerprint,config=ae.config,
+            seed=a.seed,train_sources=sorted({r["source"] for r in tr}),holdout=sorted({r["source"] for r in va}),
+            crop_seconds=n/SR,score_seconds=score_n/SR,latent_frames_per_second=SR/HOP,
+            structure_only=True,snapshots=reports))
+        print(f"Overfit step {step}: mean training objective {np.mean([r['objective'] for r in rows]):.5f}",flush=True)
+    snapshot(0)
+    stop,previous=stop_handler()
+    step=0
+    try:
+        while step<a.steps and not stop[0]:
+            ae.train()
+            indices=[rng.randrange(len(selected)) for _ in range(a.batch)]
+            x=train[indices].to(a.device)
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
+                y,_=ae(x,structure_only=True)
+            loss=lossfn(x,y)
+            if not torch.isfinite(loss):raise RuntimeError("Nonfinite capacity loss")
+            loss.backward()
+            nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
+            opt.step();step+=1
+            if step%a.every==0 or step==a.steps or stop[0]:snapshot(step)
+    finally:
+        signal.signal(signal.SIGINT,previous)
+    print("Capacity test finished; compare same-rate original excerpts, not just loss. No generative checkpoint created.",flush=True)
+
+
 def audit_codec(a):
     ae=load_codec(a.codec,a.device)
     m,fingerprint=manifest(a.cache,"pcm-v1")
@@ -1741,6 +1811,24 @@ def main():
     q = command("probe-codec",probe_codec)
     q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,default=6); q.add_argument("--per-source",type=integer,default=3); q.add_argument("--seed",type=int,default=42)
+    q = command("capacity-test",capacity_test)
+    q.set_defaults(architecture="hq",fidelity=True)
+    q.add_argument("cache"); q.add_argument("output")
+    q.add_argument("--steps",type=integer,required=True)
+    q.add_argument("--seconds",type=positive,default=6)
+    q.add_argument("--score-seconds",type=positive,default=1)
+    q.add_argument("--clips",type=integer,default=4)
+    q.add_argument("--batch",type=integer,default=1)
+    q.add_argument("--every",type=integer,default=1000)
+    q.add_argument("--lr",type=positive,default=1e-4)
+    q.add_argument("--seed",type=int,default=42)
+    q.add_argument("--width",type=integer); q.add_argument("--dim",type=integer)
+    q.add_argument("--depth",type=int,choices=[1,2,3])
+    q.add_argument("--upsample",choices=["resize","transpose"])
+    q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4])
+    q.add_argument("--noise-coherence",choices=["real","complex"],default="complex")
+    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","rave"])
+    q.add_argument("--signal-path",choices=["legacy","scaled","full"])
     q = command("audit-codec",audit_codec)
     q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive,help="Default HQ 6 seconds, legacy 1.3"); q.add_argument("--clips",type=integer,default=3)

@@ -63,6 +63,43 @@ def fingerprint(x,y,sr,hop):
         grid[str(period)]=dict(source=aa,output=bb,excess_db=float(db(bb+1e-10)-db(aa+1e-10)))
     return dict(bands=out,stride_periods_samples=grid)
 
+def transient_fingerprint(x,y,sr):
+    """Paired short-event evidence; no semantic action labels or phase match required."""
+    x=np.asarray(x,np.float64);y=np.asarray(y,np.float64)
+    out={}
+    bands=[("fullband",None)]
+    edges=sorted(set(min(sr/2,v) for v in (0,500,2000,6000,12000,18000,24000)))
+    for lo,hi in zip(edges[:-1],edges[1:]):
+        if lo==0 and hi==sr/2:continue
+        if lo==0:sos=signal.butter(3,hi,fs=sr,btype="lowpass",output="sos")
+        elif hi==sr/2:sos=signal.butter(3,lo,fs=sr,btype="highpass",output="sos")
+        else:sos=signal.butter(3,[lo,hi],fs=sr,btype="bandpass",output="sos")
+        bands.append((f"{lo:g}-{hi:g}Hz",sos))
+    for name,sos in bands:
+        a=signal.sosfilt(sos,x,axis=0) if sos is not None else x
+        b=signal.sosfilt(sos,y,axis=0) if sos is not None else y
+        trim=min(len(a)//8,round(sr*.02));a=a[trim:];b=b[trim:]
+        for ms in (1,2,5,10,20):
+            n=max(1,round(sr*ms/1000));m=len(a)//n
+            if m<3:continue
+            aa=a[:m*n].reshape(m,n,2);bb=b[:m*n].reshape(m,n,2)
+            ap=np.max(np.abs(aa),axis=1);bp=np.max(np.abs(bb),axis=1)
+            ae=np.mean(aa*aa,axis=1);be=np.mean(bb*bb,axis=1)
+            ad=np.diff(db(ae+1e-12),axis=0);bd=np.diff(db(be+1e-12),axis=0)
+            peak_gain=20*np.log10((bp+1e-6)/(ap+1e-6))
+            # Rank reference events within each band/channel; score matched
+            # windows, not independently chosen peaks in the generated signal.
+            active=(ap>=np.quantile(ap,.9,axis=0))&(ap>1e-6)
+            onset=(ad>=np.quantile(ad,.9,axis=0))&(ad>1.)&(ap[1:]>1e-6)
+            out[f"{name}/{ms}ms"]=dict(
+                peak_gain_db=[float(np.median(peak_gain[active[:,i],i])) if active[:,i].any() else None for i in range(2)],
+                peak_count=active.sum(0).tolist(),
+                attack_error_db=[float(np.mean(np.abs(ad[onset[:,i],i]-bd[onset[:,i],i]))) if onset[:,i].any() else None for i in range(2)],
+                onset_count=onset.sum(0).tolist(),
+                energy_error_db=np.mean(np.abs(db(ae+1e-12)-db(be+1e-12)),axis=0).tolist())
+    return out
+
+
 def measure(x,y,sr,hop):
     summary=diagnose_pair(x,y,sr,hop)["summary"]
     return dict(relative_error_db=error_db(x,y),**summary)
@@ -118,7 +155,7 @@ def quick_probe(ae,x):
         swap_equivariance_error_db=error_db(structural,array(swapped)),
         quarter_gain_equivariance_error_db=error_db(structural,array(quieter)),
         fractional_hop_equivariance_error_db=error_db(a,b) if len(a) and len(a)==len(b) else None,
-        frequency_fingerprint=fingerprint(src,base,sr,hop))
+        frequency_fingerprint=fingerprint(src,base,sr,hop),transient_fingerprint=transient_fingerprint(src,base,sr))
     if hq:
         difference=base-structural
         result["noise_branch"]=dict(enabled=not bootstrap,without_noise=measure(src,structural,sr,hop),

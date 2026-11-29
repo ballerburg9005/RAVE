@@ -103,6 +103,11 @@ class Tests(unittest.TestCase):
                 sf.write(source/f"{i}.wav",np.random.default_rng(i).normal(0,.03,(48000*5,2)),48000,subtype="FLOAT")
             pcm=root/"pcm";lat=root/"lat";c=root/"hq.pt";p=root/"prior.pt";ref=root/"refined.pt"
             run("ingest",source,pcm,"--rate",sr)
+            if sr==48000:
+                run("capacity-test",pcm,root/"capacity","--width",4,"--dim",8,"--depth",1,"--steps",1,"--seconds",4,"--clips",1,"--device","cpu")
+                cap=json.loads((root/"capacity"/"report.json").read_text())
+                self.assertEqual([v["step"] for v in cap["snapshots"]],[0,1])
+                self.assertEqual(cap["latent_frames_per_second"],46.875)
             if sr==12000:run("doctor","--architecture","hq","--width",4,"--dim",8,"--depth",1,"--batch",1,"--steps",1,"--crop",4,"--cache",pcm,"--context",1,"--prior-width",32,"--prior-layers",1,"--prior-batch",1,"--phase2","--device","cpu")
             args=["--architecture","hq","--width",4,"--dim",8,"--depth",1,"--seconds",4,"--batch",1,"--audio-clips",1,"--audio-seconds",1.3,"--device","cpu"]
             if sr==12000:
@@ -142,6 +147,14 @@ class Tests(unittest.TestCase):
             self.assertTrue(np.isfinite(x).all())
             run("evaluate",pcm,root/"eval","--codec",ref,"--seconds",1,"--clips",1,"--device","cpu")
             self.assertEqual(json.loads((root/"eval"/"report.json").read_text())["sample_rate"],sr)
+
+    def test_short_event_diagnostics(self):
+        from codec_audit import transient_fingerprint
+        x=np.random.default_rng(7).normal(0,.03,(12000,2))
+        q=transient_fingerprint(x,x*.5,12000)
+        self.assertAlmostEqual(q["fullband/2ms"]["peak_gain_db"][0],-6.02,places=1)
+        self.assertGreater(q["fullband/2ms"]["peak_count"][0],0)
+        self.assertAlmostEqual(q["fullband/2ms"]["energy_error_db"][0],6.02,places=1)
 
     def test_fidelity_codec_geometry_and_loss(self):
         from hq_codec import HQCodec,HQAudioLoss,DilatedResidual
