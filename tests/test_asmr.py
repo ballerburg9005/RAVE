@@ -143,6 +143,28 @@ class Tests(unittest.TestCase):
             run("evaluate",pcm,root/"eval","--codec",ref,"--seconds",1,"--clips",1,"--device","cpu")
             self.assertEqual(json.loads((root/"eval"/"report.json").read_text())["sample_rate"],sr)
 
+    def test_fidelity_codec_geometry_and_loss(self):
+        from hq_codec import HQCodec,HQAudioLoss,DilatedResidual
+        for sr in (12000,24000,48000):
+            for mult in (2,4):
+                m=HQCodec(sr=sr,width=4,dim=8,depth=1,upsample="transpose",signal_path="full",
+                    fidelity=True,latent_rate_multiplier=mult,loss_profile="fidelity",noise_coherence="complex")
+                self.assertAlmostEqual(sr/m.hop,23.4375*mult)
+                x=torch.randn(1,2,m.hop*16)*.02
+                y,kl=m(x);self.assertEqual(x.shape,y.shape)
+                loss=HQAudioLoss(m);v=loss(x,y)+.005*kl
+                self.assertTrue(torch.isfinite(v));v.backward()
+                self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters()))
+                self.assertIn("attack",loss.last)
+                self.assertTrue(all(layer.scale==1. for layer in m.modules() if isinstance(layer,DilatedResidual)))
+                m.eval()
+                with torch.no_grad():
+                    z=m.encode(x);self.assertTrue(torch.equal(m.decode(z),m.decode(z)))
+                self.assertEqual(HQCodec(**m.config).hop,m.hop)
+        m=HQCodec(width=4,dim=8,depth=1,loss_profile="rave")
+        x=torch.randn(1,2,m.hop*8)*.02
+        self.assertTrue(torch.isfinite(HQAudioLoss(m)(x,m(x)[0])))
+
     def test_hq_codec(self):
         from hq_codec import HQCodec,HQAudioLoss,augment_stereo
         for sr in (12000,24000,48000):

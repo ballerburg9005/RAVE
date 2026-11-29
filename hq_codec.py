@@ -11,6 +11,19 @@ from torch.nn.utils.parametrizations import weight_norm
 from pqmf import PQMF
 
 RATIOS={12000:[4,2,2,2],24000:[4,4,2,2],48000:[4,4,4,2]}
+HIGH_RATE_RATIOS={
+    2:{12000:[2,2,2,2],24000:[4,2,2,2],48000:[4,4,2,2]},
+    4:{12000:[2,2,2,1],24000:[2,2,2,2],48000:[4,2,2,2]},
+}
+
+def initialize_full_residuals(module):
+    # Small initial weights, not a permanent constraint on residual strength.
+    initialize_signal_path(module)
+    with torch.no_grad():
+        for layer in module.modules():
+            if isinstance(layer,DilatedResidual):
+                layer.net[-1].parametrizations.weight.original0.mul_(.2)
+
 
 def conv(a,b,k,**kw):
     return weight_norm(nn.Conv1d(a,b,k,**kw))
@@ -40,7 +53,7 @@ class Upsample(nn.Module):
     def __init__(self,c,d,r,mode):
         super().__init__()
         self.r=r;self.mode=mode
-        self.net=(conv(c,d,2*r+1,padding=r,bias=False) if mode=="resize"
+        self.net=(conv(c,d,2*r+1,padding=r,bias=False) if mode=="resize" or r==1
                   else weight_norm(nn.ConvTranspose1d(c,d,2*r,stride=r,padding=r//2,bias=False)))
     def forward(self,x):
         if self.mode=="resize":x=F.interpolate(x,scale_factor=self.r,mode="nearest")
@@ -53,16 +66,17 @@ class StereoFilteredNoise(nn.Module):
     Evaluation uses a stateless index-based seed so overlapping decode windows
     share the same excitation at identical absolute positions.
     """
-    def __init__(self,width,sr,bands=16,coherence="real"):
+    def __init__(self,width,sr,bands=16,coherence="real",fidelity=False):
         super().__init__()
         if coherence not in ("real","complex"):raise ValueError("Invalid noise coherence")
         self.coherence=coherence;self.controls=4 if coherence=="complex" else 3
-        self.bands=bands;self.h=sr//1500;self.win=2*self.h;self.bins=self.h+1
+        self.fidelity=fidelity
+        self.bands=bands;self.h=sr//(3000 if fidelity else 1500);self.win=2*self.h;self.bins=self.h+1
         self.head=nn.Sequential(conv(width,max(32,width),3,padding=1),
                                 nn.LeakyReLU(.2),nn.Conv1d(max(32,width),self.controls*bands*self.bins,1))
         with torch.no_grad():
             self.head[-1].weight.mul_(.05)
-            self.head[-1].bias[:2*bands*self.bins].fill_(-8.)
+            self.head[-1].bias[:2*bands*self.bins].fill_(-6. if fidelity else -8.)
             self.head[-1].bias[2*bands*self.bins:].zero_()
         self.register_buffer("window",torch.hann_window(self.win).sqrt())
     def excitation(self,b,frames,device,offset):
@@ -85,7 +99,8 @@ class StereoFilteredNoise(nn.Module):
         pooled=F.avg_pool1d(F.pad(x,(self.h,self.h),mode="replicate"),self.win,self.h)
         controls=self.head(pooled).float().reshape(b,self.controls,self.bands,self.bins,-1).permute(0,1,2,4,3)
         with torch.autocast(device_type=x.device.type,enabled=False):
-            amp=F.softplus(controls[:,:2]).clamp_max(2.)
+            amp=F.softplus(controls[:,:2])
+            if not self.fidelity:amp=amp.clamp_max(2.)
             if self.coherence=="complex":
                 # Map unconstrained real/imaginary coefficients into the unit
                 # disk; real DC/Nyquist endpoints satisfy Hermitian symmetry.
@@ -106,7 +121,7 @@ class StereoFilteredNoise(nn.Module):
             return y.reshape(b,2*self.bands,t+2*self.h)[...,self.h:self.h+t]
 
 class HQDecoder(nn.Module):
-    def __init__(self,width,dim,ratios,dilations,sr,upsample,noise_coherence,signal_path):
+    def __init__(self,width,dim,ratios,dilations,sr,upsample,noise_coherence,signal_path,fidelity=False):
         super().__init__()
         c=width*2**len(ratios)
         net=[conv(dim,c,3,padding=1)]
@@ -116,10 +131,10 @@ class HQDecoder(nn.Module):
             net.extend(DilatedResidual(c,d,.2 if signal_path=="scaled" else 1.) for d in ds)
         self.net=nn.Sequential(*net,nn.LeakyReLU(.2))
         self.wave=conv(c,64,7,padding=3)
-        self.noise=StereoFilteredNoise(c,sr,coherence=noise_coherence)
+        self.noise=StereoFilteredNoise(c,sr,coherence=noise_coherence,fidelity=fidelity)
         self.signal_path=signal_path
-        if signal_path=="scaled":
-            initialize_signal_path(self.net)
+        if signal_path in ("scaled","full"):
+            (initialize_full_residuals if signal_path=="full" else initialize_signal_path)(self.net)
             # A small initial output avoids large noise/constant predictions.
             with torch.no_grad():
                 self.wave.parametrizations.weight.original0.mul_(.1)
@@ -131,21 +146,26 @@ class HQDecoder(nn.Module):
         return torch.tanh(clean+(self.noise(h,offset)*noise_scale if noise and noise_scale>0. else 0.))
 
 class HQCodec(nn.Module):
-    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy",signal_path="legacy"):
+    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy",signal_path="legacy",fidelity=False,latent_rate_multiplier=1):
         super().__init__()
-        if loss_profile not in ("legacy","physical"):raise ValueError("Unknown loss profile")
-        if signal_path not in ("legacy","scaled"):raise ValueError("Unknown signal path")
+        if loss_profile not in ("legacy","physical","fidelity","rave"):raise ValueError("Unknown loss profile")
+        if signal_path not in ("legacy","scaled","full"):raise ValueError("Unknown signal path")
         self.signal_path=signal_path
+        self.fidelity=fidelity
         self.stochastic_scale=1.
         self.loss_profile=loss_profile
         if sr not in RATIOS or depth not in (1,2,3) or upsample not in ("resize","transpose"):
             raise ValueError("Unsupported HQ configuration")
         self.sr,self.dim=sr,dim
-        self.ratios=RATIOS[sr];self.hop=16*math.prod(self.ratios)
+        if latent_rate_multiplier not in (1,2,4):raise ValueError("Invalid latent rate multiplier")
+        self.ratios=(RATIOS if latent_rate_multiplier==1 else HIGH_RATE_RATIOS[latent_rate_multiplier])[sr]
+        self.hop=16*math.prod(self.ratios)
         self.config=dict(sr=sr,width=width,dim=dim,depth=depth,architecture=architecture,upsample=upsample)
         if noise_coherence!="real":self.config["noise_coherence"]=noise_coherence
         if loss_profile!="legacy":self.config["loss_profile"]=loss_profile
         if signal_path!="legacy":self.config["signal_path"]=signal_path
+        if fidelity:self.config["fidelity"]=True
+        if latent_rate_multiplier!=1:self.config["latent_rate_multiplier"]=latent_rate_multiplier
         self.pqmf=PQMF()
         ds=[1,3,9][:depth]
         dilation=[ds,ds,ds,ds[:2]]
@@ -153,18 +173,18 @@ class HQCodec(nn.Module):
         stride=1;radius=3
         for r,d in zip(self.ratios,dilation):
             enc.extend(DilatedResidual(c,j,.2 if signal_path=="scaled" else 1.) for j in d)
-            enc.extend([nn.LeakyReLU(.2),conv(c,c*2,2*r,stride=r,padding=r//2,bias=False)])
+            enc.extend([nn.LeakyReLU(.2),conv(c,c*2,2*r if r>1 else 3,stride=r,padding=r//2 if r>1 else 1,bias=False)])
             radius+=(sum(d)+r)*stride;stride*=r;c*=2
         head=nn.Conv1d(c,2*dim,3,padding=1)
         with torch.no_grad():head.bias[dim:].fill_(-5.)
         enc.extend([nn.LeakyReLU(.2),weight_norm(head)])
         self.encoder=nn.Sequential(*enc)
-        self.decoder=HQDecoder(width,dim,self.ratios,dilation,sr,upsample,noise_coherence,signal_path)
-        if signal_path=="scaled":
-            initialize_signal_path(self.encoder)
+        self.decoder=HQDecoder(width,dim,self.ratios,dilation,sr,upsample,noise_coherence,signal_path,fidelity)
+        if signal_path in ("scaled","full"):
+            (initialize_full_residuals if signal_path=="full" else initialize_signal_path)(self.encoder)
             with torch.no_grad():
                 head.parametrizations.weight.original0.mul_(.25)
-                head.bias[dim:].fill_(-8.)
+                head.bias[dim:].fill_(-4.5 if fidelity else -8.)
         # Conservative per-side receptive field estimate, including PQMF
         # filter support and noise conditioning. Used for valid-signal crop.
         radius+=stride
@@ -173,8 +193,10 @@ class HQCodec(nn.Module):
     def distribution(self,x):
         if x.ndim!=3 or x.shape[1]!=2 or x.shape[-1]%self.hop:raise ValueError("Expected aligned stereo input")
         sub=self.pqmf(x)
-        if self.signal_path=="scaled":sub=sub*32.
+        if self.signal_path in ("scaled","full"):sub=sub*32.
         mean,logvar=self.encoder(sub).float().chunk(2,1)
+        if self.fidelity:
+            return mean,2*(F.softplus(logvar)+1e-4).log()
         return mean,logvar.clamp(-10,4)
     def encode(self,x):return self.distribution(x)[0]
     def decode(self,z,offset=0,noise=True):
@@ -195,8 +217,10 @@ class HQAudioLoss(nn.Module):
     def __init__(self,ae):
         super().__init__()
         self.sr=ae.sr;self.margin=ae.valid_margin;self.pqmf=PQMF()
-        self.scales=[128*ae.sr//12000,256*ae.sr//12000,512*ae.sr//12000,1024*ae.sr//12000]
-        self.sub_scales=[n*ae.sr//12000 for n in (32,64)] if ae.loss_profile=="physical" else [32,64]
+        self.profile=ae.loss_profile
+        self.scales=[n*ae.sr//12000 for n in ((64,128,256,512,1024,2048) if self.profile=="fidelity" else (128,256,512,1024))]
+        self.sub_scales=[n*ae.sr//12000 for n in (8,16,32,64,128)] if self.profile=="fidelity" else ([n*ae.sr//12000 for n in (32,64)] if self.profile=="physical" else [32,64])
+        if self.profile=="rave":self.scales=self.sub_scales=[128,256,512,1024,2048]
         for n in sorted(set(self.scales+self.sub_scales)):
             self.register_buffer(f"w{n}",torch.hann_window(n))
         self.last={}
@@ -209,9 +233,41 @@ class HQAudioLoss(nn.Module):
     def balanced(self,a,b,floor):
         dims=tuple(range(2,a.ndim))
         return ((a-b).abs().mean(dims)/(a.abs().mean(dims).detach()+floor)).mean()
+    def spectral_distance(self,a,b,floor):
+        if self.profile!="fidelity":return self.balanced(a,b,floor)
+        dims=tuple(range(2,a.ndim))
+        return ((a-b).square().mean(dims)/(a.square().mean(dims).detach()+floor**2)).mean()
+    def rave_reference(self,x,y):
+        # Upstream v2 relative squared and log magnitude, fullband and PQMF.
+        total=x.new_zeros(())
+        for a,b in ((x,y),(self.pqmf(x),self.pqmf(y))):
+            for n in self.scales:
+                p=self.spec(a,n).abs()*math.sqrt(n)
+                q=self.spec(b,n).abs()*math.sqrt(n)
+                total=total+(p-q).square().mean()/p.square().mean().detach().clamp_min(1e-12)
+                total=total+(torch.log(p+1e-7)-torch.log(q+1e-7)).abs().mean()
+        self.last={"rave_spectral":total.detach()}
+        return total
+    def transient_loss(self,x,y,aa,bb):
+        peak=x.new_zeros(());energy=x.new_zeros(());attack=x.new_zeros(())
+        for a,b,rate in ((x,y,self.sr),(aa,bb,self.sr/16)):
+            for ms in (1,2,5,10):
+                k=max(1,round(rate*ms/1000))
+                if a.shape[-1]<2*k:continue
+                p=F.avg_pool1d(a.square(),k,k)
+                q=F.avg_pool1d(b.square(),k,k)
+                lp=(p+1e-10).log();lq=(q+1e-10).log()
+                energy=energy+(lp-lq).abs().mean()/8
+                attack=attack+(lp.diff(dim=-1)-lq.diff(dim=-1)).abs().mean()/8
+                p=F.max_pool1d(a.abs(),k,k)
+                q=F.max_pool1d(b.abs(),k,k)
+                peak=peak+((p+1e-5).log()-(q+1e-5).log()).abs().mean()/8
+        return peak,energy,attack
     def forward(self,x,y):
         with torch.autocast(device_type=x.device.type,enabled=False):
             x,y=self.crop(x.float()),self.crop(y.float())
+            if self.profile=="rave":return self.rave_reference(x,y)
+            floor=1e-6 if self.profile=="fidelity" else 1e-4
             def views(v):
                 l,r=v.unbind(1)
                 return torch.stack([l,r,(l+r)*.5,(l-r)*.5],1)
@@ -224,8 +280,8 @@ class HQAudioLoss(nn.Module):
                 # Equal contribution of four frequency regions and each
                 # example/view; absolute floor bounds near-silent gradients.
                 for aa,bb in zip(torch.tensor_split(p,4,dim=2),torch.tensor_split(q,4,dim=2)):
-                    spectral+=self.balanced(aa,bb,1e-4)/4
-                spectral+=(torch.log1p(p/1e-4)-torch.log1p(q/1e-4)).abs().mean()*.5
+                    spectral+=self.spectral_distance(aa,bb,floor)/4
+                spectral+=(torch.log1p(p/floor)-torch.log1p(q/floor)).abs().mean()*(1. if self.profile=="fidelity" else .5)
                 def cov(z):
                     l,r=z[:,0],z[:,1]
                     def smooth(v):
@@ -246,7 +302,8 @@ class HQAudioLoss(nn.Module):
             sub=0.
             for n in self.sub_scales:
                 u,v=self.spec(aa,n).abs(),self.spec(bb,n).abs()
-                sub+=.5*(self.balanced(u,v,3e-5)+.5*(torch.log1p(u/3e-5)-torch.log1p(v/3e-5)).abs().mean())
+                sub_floor=1e-6 if self.profile=="fidelity" else 3e-5
+                sub+=(self.spectral_distance(u,v,sub_floor)+(1. if self.profile=="fidelity" else .5)*(torch.log1p(u/sub_floor)-torch.log1p(v/sub_floor)).abs().mean())/len(self.sub_scales)
             env=0.
             for ms in (10,40):
                 k=min(x.shape[-1],max(2,round(self.sr*ms/1000)))
@@ -255,6 +312,10 @@ class HQAudioLoss(nn.Module):
                 env+=(torch.log(p+1e-8)-torch.log(q+1e-8)).abs().mean()*.25
             total=.15*waveform+spectral+.5*sub+.3*coherence+.2*env
             self.last={k:v.detach() for k,v in dict(waveform=waveform,spectral=spectral,subband=sub,coherence=coherence,envelope=env).items()}
+            if self.profile=="fidelity":
+                peak,energy,attack=self.transient_loss(x,y,aa,bb)
+                total=total+.35*peak+.35*energy+.25*attack+.5*sub
+                self.last.update(peak=peak.detach(),short_energy=energy.detach(),attack=attack.detach())
             return total
 
 def augment_stereo(x,y):
