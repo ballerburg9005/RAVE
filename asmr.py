@@ -72,7 +72,7 @@ def codec_config(a,sr):
         multiplier=getattr(a,"latent_rate_multiplier",None) or (2 if fidelity else 1)
         if multiplier!=1:config["latent_rate_multiplier"]=multiplier
         if a.noise_coherence!="real":config["noise_coherence"]=a.noise_coherence
-        profile=getattr(a,"loss_profile",None) or ("fidelity" if fidelity else "physical")
+        profile=getattr(a,"loss_profile",None) or ("fidelity-v2" if fidelity else "physical")
         if profile!="legacy":config["loss_profile"]=profile
         path=getattr(a,"signal_path",None) or ("full" if fidelity else "scaled")
         if path!="legacy":config["signal_path"]=path
@@ -1714,7 +1714,7 @@ def main():
     q.add_argument("--fidelity",action="store_true",help="Fidelity-first HQ: width 96, dim 128, doubled latent rate, full residuals")
     q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4],help="HQ latent rate multiplier; fidelity default 2")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
-    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","rave"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
+    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","fidelity-v2","rave"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
     q.add_argument("--signal-path",choices=["legacy","scaled","full"],help="Fresh HQ uses scaled residual signal path; old checkpoints retain theirs")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
@@ -1760,7 +1760,7 @@ def main():
     q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4],help="HQ latent rate multiplier; fidelity default 2")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
     q.add_argument("--signal-path",choices=["legacy","scaled","full"],help="Fresh HQ uses scaled signal path; resume retains saved architecture")
-    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","rave"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
+    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","fidelity-v2","rave"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
@@ -1829,7 +1829,7 @@ def main():
     q.add_argument("--upsample",choices=["resize","transpose"])
     q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4])
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex")
-    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","rave"])
+    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","fidelity-v2","rave"])
     q.add_argument("--signal-path",choices=["legacy","scaled","full"])
     q = command("audit-codec",audit_codec)
     q.add_argument("cache"); q.add_argument("output"); q.add_argument("--codec",required=True)
