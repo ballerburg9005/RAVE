@@ -72,8 +72,8 @@ def codec_config(a,sr):
         multiplier=getattr(a,"latent_rate_multiplier",None) or (2 if fidelity else 1)
         if multiplier!=1:config["latent_rate_multiplier"]=multiplier
         if a.noise_coherence!="real":config["noise_coherence"]=a.noise_coherence
-        transient_dim=getattr(a,"transient_dim",0)
-        if transient_dim:config.update(transient_dim=transient_dim,transient_stride=a.transient_stride)
+        transient_dim=getattr(a,"transient_dim",0) or 0
+        if transient_dim:config.update(transient_dim=transient_dim,transient_stride=a.transient_stride or 64)
         profile=getattr(a,"loss_profile",None) or ("fidelity-v3" if transient_dim else ("fidelity-v2" if fidelity else "physical"))
         if profile!="legacy":config["loss_profile"]=profile
         path=getattr(a,"signal_path",None) or ("full" if fidelity else "scaled")
@@ -680,7 +680,7 @@ def train_codec(a):
         source_config=resume_ck["config"] if resume_ck is not None else torch.load(a.init_from,map_location="cpu",weights_only=True)["config"]
         if source_config.get("architecture")=="hq":
             for attr,default in (("width",48),("dim",64),("depth",3),("upsample","resize"),
-                                 ("loss_profile","legacy"),("signal_path","legacy"),("latent_rate_multiplier",1)):
+                                 ("loss_profile","legacy"),("signal_path","legacy"),("latent_rate_multiplier",1),("transient_dim",0),("transient_stride",64)):
                 if getattr(a,attr,None) is None:setattr(a,attr,source_config.get(attr,default))
             if source_config.get("fidelity"):a.fidelity=True
     config=codec_config(a,m["sample_rate"])
@@ -1734,8 +1734,8 @@ def main():
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
     q.add_argument("--upsample",choices=["resize","transpose"],help="Fidelity default transpose; preview default resize")
     q.add_argument("--fidelity",action="store_true",help="Fidelity-first HQ: width 96, dim 128, doubled latent rate, full residuals")
-    q.add_argument("--transient-dim",type=int,default=0,help="Native 48 kHz fast latent dimensions per subframe; 0 disables branch")
-    q.add_argument("--transient-stride",type=int,choices=[32,64,128],default=64)
+    q.add_argument("--transient-dim",type=int,default=None,help="Native 48 kHz fast latent dimensions per subframe; 0 disables branch")
+    q.add_argument("--transient-stride",type=int,choices=[32,64,128])
     q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4],help="HQ latent rate multiplier; fidelity default 2")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
     q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","fidelity-v2","fidelity-v3","rave"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
@@ -1781,8 +1781,8 @@ def main():
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
     q.add_argument("--upsample",choices=["resize","transpose"],help="Fidelity default transpose; preview default resize")
     q.add_argument("--fidelity",action="store_true",help="Fidelity-first HQ: width 96, dim 128, doubled latent rate, full residuals")
-    q.add_argument("--transient-dim",type=int,default=0,help="Native 48 kHz fast latent dimensions per subframe; 0 disables branch")
-    q.add_argument("--transient-stride",type=int,choices=[32,64,128],default=64)
+    q.add_argument("--transient-dim",type=int,default=None,help="Native 48 kHz fast latent dimensions per subframe; 0 disables branch")
+    q.add_argument("--transient-stride",type=int,choices=[32,64,128])
     q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4],help="HQ latent rate multiplier; fidelity default 2")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
     q.add_argument("--signal-path",choices=["legacy","scaled","full"],help="Fresh HQ uses scaled signal path; resume retains saved architecture")
@@ -1855,8 +1855,8 @@ def main():
     q.add_argument("--width",type=integer); q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
     q.add_argument("--upsample",choices=["resize","transpose"])
-    q.add_argument("--transient-dim",type=int,default=0,help="Native 48 kHz fast latent dimensions per subframe; 0 disables branch")
-    q.add_argument("--transient-stride",type=int,choices=[32,64,128],default=64)
+    q.add_argument("--transient-dim",type=int,default=None,help="Native 48 kHz fast latent dimensions per subframe; 0 disables branch")
+    q.add_argument("--transient-stride",type=int,choices=[32,64,128])
     q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4])
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex")
     q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","fidelity-v2","fidelity-v3","rave"])
