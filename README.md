@@ -352,3 +352,20 @@ python asmr.py capacity-test pcm48-test runs/capacity48-v2-long --minutes 180 --
 ```
 
 The capacity test now accepts wall-time budgets and/or absolute step caps, logs measured throughput, writes matched previews and report snapshots at step milestones or every five minutes, and saves a diagnostic model/optimizer/RNG state atomically for resume. `--resume` requires identical model, crop, seed, batch and objective settings; `--minutes` is the budget for the current invocation. This state is not a production codec checkpoint. Stop early if matched transients, waveform SNR, active band energy and stereo structure stagnate despite a falling objective. Compare actual audio, never raw objectives between profiles. If it cannot fit a few familiar examples, do not spend a week on generalization. If it can, follow with a bounded held-out production-trainer pilot before committing days; no test can guarantee final perceptual quality.
+
+
+## Oracle scaffold comparison and predictive gestures
+
+```sh
+python scaffold_oracle.py lat12-frozen runs/scaffold-oracle --pcm pcm12 --hierarchy runs/hier12-frozen.pt --codec runs/codec12-frozen.pt --seconds 60 --clips 3 --steps 64
+```
+
+Use a frozen copy of the trained hierarchy. For each held-out excerpt this writes aligned source, codec-only reconstruction, PCA-guide-only reconstruction, real-scaffold plus generated residual, reversed scaffold with matched residual noise, and unrestricted hierarchy generation. Only the aligned variants receive reconstruction scores. All variants get descriptive spectral power and spatial statistics, including overall channel balance, sustained channel occupancy and short-term ILD jumps. **Do not impose stereo symmetry.** A real artist's preferred side may reflect handedness, microphone placement, tool use or recording setup. Compare against actual source distributions rather than treating sustained left/right preference as inherently unnatural. Handedness itself is not established by audio.
+
+The new experimental nonlinear gesture tokenizer uses ordered latent patches, nonlinear compression, reconstruction of within-block motion, and causal prediction/retrieval of fixed future event targets over several horizons. Within-recording negatives discourage identifying the recording alone as a solution. Its targets still derive from the frozen PCA basis; this is not a proven semantic/action representation. Train it independently:
+
+```sh
+python gesture_tokenizer.py lat12-frozen runs/gesture12.pt --hierarchy runs/hier12-frozen.pt --codec runs/codec12-frozen.pt --batch 8 --every 2000
+```
+
+This trains the representation, not yet a complete replacement generative hierarchy. Its matched reference/guide previews isolate the representation's fidelity. A new conditional residual renderer and causal prior on these learned tokens are required before generating from this tokenizer. Compare the oracle experiment first; do not assume a better planner will repair a poor codec or detail renderer. The uploaded example was dominated by low-frequency energy, but excess relative to real recordings must be established against matched source data, not guessed from one sample.
