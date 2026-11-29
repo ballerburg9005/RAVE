@@ -1650,7 +1650,7 @@ def evaluate_prior(a):
                 alternative=sample(model,n,a.steps,a.seed+i,a.device,disrupted[0],solver=a.solver)
                 # Restore the identical original prefix for listening comparisons.
                 # Only the suffix was generated from the disrupted history.
-                alternative[:prefix]=ref[:prefix]
+                alternative=torch.cat((ref[:prefix],alternative[prefix:]),dim=0)
                 variants["continued_shuffled_history"]=alternative
                 groups.setdefault("continued_shuffled_history",[])
                 continuation_pairs.append(dict(clip=i+1,seed=a.seed+i,suffix_delta_rms=float((alternative[prefix:]-variants["continued"][prefix:]).square().mean().sqrt())))
