@@ -266,15 +266,19 @@ class HQCodec(nn.Module):
             return mean,2*(F.softplus(logvar)+1e-4).log()
         return mean,logvar.clamp(-10,4)
     def encode(self,x):return self.distribution(x)[0]
-    def decode(self,z,offset=0,noise=True):
+    def decode(self,z,offset=0,noise=True,return_slow=False):
         slow=z[:,:self.base_dim] if self.transient_dim else z
-        y=self.pqmf.inverse(self.decoder(slow,offset*self.hop//16,noise,self.stochastic_scale))
+        base=self.pqmf.inverse(self.decoder(slow,offset*self.hop//16,noise,self.stochastic_scale))
+        y=base
         if self.transient_dim:y=y+self.decoder.transient(slow,z[:,self.base_dim:])
-        return y
-    def forward(self,x,structure_only=False):
+        return (y,base) if return_slow else y
+    def forward(self,x,structure_only=False,return_slow=False):
         mean,logvar=self.distribution(x)
         z=mean+torch.randn_like(mean)*torch.exp(.5*logvar)*self.stochastic_scale if self.training and not structure_only else mean
         kl=.5*(mean.square()+logvar.exp()-logvar-1).mean()
+        if return_slow:
+            y,base=self.decode(z,noise=not structure_only,return_slow=True)
+            return y,kl,base
         return self.decode(z,noise=not structure_only),kl
 
 class HQAudioLoss(nn.Module):
