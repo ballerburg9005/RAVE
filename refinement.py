@@ -49,19 +49,21 @@ def generator_losses(real,fake,relative=False,fidelity=False):
            for (_,rs),(_,fs) in zip(real,fake))/len(real)
     return adv,fm
 
-def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_generator=True,update_discriminator=True):
+def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_generator=True,update_discriminator=True,decode_noise=None):
     # Use the exact representation cached by prepare (posterior mean).
     ae.eval()
     with torch.no_grad(): z=ae.encode(x)
     hq=isinstance(critic,HQCritic)
     crop=lossfn.crop if hq else lambda v:v
     target=crop(x)
+    def decode():
+        return ae.decode(z) if decode_noise is None else ae.decode(z,noise=decode_noise)
     ae.decoder.train()
     dloss=None
     if update_discriminator:
         critic.requires_grad_(True)
         opt_d.zero_grad(set_to_none=True)
-        with torch.no_grad(): fake=crop(ae.decode(z))
+        with torch.no_grad(): fake=crop(decode())
         dloss=discriminator_loss(critic(target),critic(fake))
         if not torch.isfinite(dloss): raise RuntimeError("Nonfinite discriminator loss")
         dloss.backward()
@@ -72,7 +74,7 @@ def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_gen
     opt_g.zero_grad(set_to_none=True)
     ae.decoder.train()
     try:
-        y=ae.decode(z)
+        y=decode()
         with torch.no_grad(): real=critic(target)
         adv,fm=generator_losses(real,critic(crop(y)),relative=hq,fidelity=getattr(critic,"fidelity",False))
         recon=lossfn(x,y)
