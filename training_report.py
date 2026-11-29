@@ -89,7 +89,7 @@ def read_json(path):
     except (OSError,ValueError): return {}
 
 def numeric_tree(v):
-    if number(v): return v
+    if number(v) or isinstance(v,bool): return v
     if isinstance(v,list): return [numeric_tree(x) for x in v]
     if isinstance(v,dict): return {k:numeric_tree(x) for k,x in v.items() if k not in ("source","file","reference","reconstruction","offset_samples","start_seconds")}
     return None
@@ -290,13 +290,38 @@ def publish(remote="origin",metrics_only=False):
     files={"report.json":raw}
     # Small standalone current evaluations avoid the GitHub large-file read limit.
     for name,ev in report["evaluations"].items():
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+",name):continue
         summary=dict(ev)
         for key in ("snapshots","reports"):
             if isinstance(summary.get(key),list) and len(summary[key])>2:
                 summary[key]=[summary[key][0],summary[key][-1]]
         files[f"evaluation-{name}.json"]=(json.dumps(summary,separators=(",",":"),allow_nan=False)+"\n").encode()
+    for name,run in report["runs"].items():
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+",name):continue
+        summary=dict(history=run["history"],tensorboard={k:thin(v,30) for k,v in run["tensorboard"].items()},
+                     validation_cohort=report["validation_cohorts"].get(name+"-samples"),
+                     codec_audit=report["codec_audits"].get(name+"-samples"))
+        files[f"run-{name}.json"]=(json.dumps(summary,separators=(",",":"),allow_nan=False)+"\n").encode()
     push_tree(remote,BRANCH,files)
     print(f"Training report published: {len(report['runs'])} runs ({len(raw)//1024} KiB)",flush=True)
+
+# Opt-in automatic numeric reports from training processes. Never upload audio.
+# Publishing is best effort and cannot invalidate a completed checkpoint.
+_last_auto_report=time.monotonic()
+
+def auto_publish(force=False):
+    global _last_auto_report
+    if not force and time.monotonic()-_last_auto_report<900:return
+    try:
+        setting=subprocess.run(["git","config","--local","--bool","--get","asmr.autoReport"],
+                               capture_output=True,text=True,timeout=5)
+        if setting.returncode or setting.stdout.strip()!="true":return
+        _last_auto_report=time.monotonic()
+        subprocess.run([sys.executable,str(Path(__file__).resolve()),"--publish","--metrics-only"],
+                       check=True,timeout=120)
+    except (OSError,subprocess.SubprocessError) as e:
+        print(f"Automatic numeric report failed ({type(e).__name__}); local results are safe. Retry python training_report.py --publish --metrics-only",file=sys.stderr,flush=True)
+
 
 def install(public_audio=False):
     root=Path(git("rev-parse","--show-toplevel"))
