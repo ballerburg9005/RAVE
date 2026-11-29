@@ -798,7 +798,7 @@ def train_codec(a):
         loss.backward()
         grad=nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
         opt.step();step+=1
-        eta=progress.report(step,a.every,last_save)
+        eta=progress.report(step,a.every,last_save,preview_interval=a.validation_minutes*60)
         if step==initial_step+1 or step%a.log_every==0 or eta is not None:
             monitor.scalars(step,**{"train/loss":loss.item(),"train/recon":recon.item(),"train/kl":kl.item(),"train/lr":opt.param_groups[0]["lr"]})
             if a.spatial_weight: monitor.scalars(step,**{"spatial/train_"+k:v.item() for k,v in spatial_terms.items()})
@@ -812,7 +812,10 @@ def train_codec(a):
         if eta is not None:
             print(f"recon={recon.item():.4f} kl={kl.item():.4f} total={loss.item():.4f}",flush=True)
             monitor.scalars(step,**{"performance/"+k:v for k,v in eta.items() if k!="step"})
-        if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=300 or not training_active(a,step,start,stop):
+        if step==initial_step+1 or step%a.every==0 or time.monotonic()-last_save>=a.validation_minutes*60 or not training_active(a,step,start,stop):
+            # Persist the optimizer and RNG before any potentially expensive
+            # validation/preview. A preview failure must not discard training.
+            checkpoint()
             validation_start=time.monotonic()
             ae.eval()
             with torch.no_grad():
@@ -829,7 +832,6 @@ def train_codec(a):
             monitor.scalars(step,**{"spatial/validation_"+k:v.item() for k,v in vterms.items()})
             monitor.scalars(step,**{"validation/posterior_std":posterior_std,"validation/latent_temporal_std":latent_std})
             cohort_report=hq_validation_cohort(ae,lossfn,spatialfn,cohort,a.spatial_weight) if hq else None
-            checkpoint()
             if cohort_report is not None:
                 avg=cohort_report["mean"]
                 atomic_json(out/"cohort-latest.json",dict(step=step,sample_rate=SR,**cohort_report))
@@ -1767,6 +1769,7 @@ def main():
     q.add_argument("--steps",type=integer,help="Optional absolute update limit; default: train until stopped")
     q.add_argument("--minutes",type=positive,help="Optional wall-time limit; default: none")
     q.add_argument("--every",type=integer,default=5000)
+    q.add_argument("--validation-minutes",type=positive,default=5,help="Maximum minutes between validation/preview checkpoints; use 20-30 for long HQ runs")
     q.add_argument("--lr",type=positive,help="Base rate: HQ 1e-4, legacy 3e-4; preserve schedule on resume unless changed")
     q.add_argument("--lr-warmup-steps",type=int,help="HQ default 500, legacy 0")
     q.add_argument("--lr-decay-steps",type=int,help="Optional cosine-decay length in updates; default 0 (constant after warmup)")
