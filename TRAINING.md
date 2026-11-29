@@ -524,3 +524,37 @@ multi-rate transformer. Keep the frozen checkpoint unchanged if resuming.
 The training budget does not include cache preparation/evaluation.
 Codec-reference, freely generated, shuffled and real-prefix continuation
 previews distinguish codec fidelity from failures of prior sampling.
+
+
+## Required telemetry for assisted experiments
+
+Every experiment discussed with a remote reviewer should end with a numeric
+report publication. Do not rerun an experiment just to publish its metrics.
+
+```bash
+python training_report.py --publish --metrics-only
+```
+
+To enable automatic numeric publication from future `asmr.py train-codec`,
+`train`, `refine-codec` and `evaluate-prior` commands, once per checkout:
+
+```bash
+git config --local asmr.autoReport true
+```
+
+Training checks for publication at validation boundaries (at least 15 minutes
+apart) and publishes on normal completion, including graceful stops.
+Prior evaluation publishes on completion. These hooks are opt-in and
+metrics-only, even when public audio is separately enabled. Publication
+errors are reported without discarding local checkpoints. Processes
+launched before the update need manual publication; never restart training
+just to obtain telemetry. For other diagnostic scripts, append
+`&& python training_report.py --publish --metrics-only` to the command.
+
+The reviewer should inspect the `training-report` branch, especially
+`run-micro-generalization.json`, `run-micro-flow-probe.json`,
+`evaluation-micro-flow-listen.json` and other `run-*.json` /
+`evaluation-*.json` summaries. These contain numeric results without
+weights, source PCM, audio files or original recording names.
+A missing or stale report is not evidence of failed training.
+Disable automatic publishing with `git config --local asmr.autoReport false`.
