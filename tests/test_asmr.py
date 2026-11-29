@@ -775,6 +775,24 @@ class Tests(unittest.TestCase):
             self.assertTrue((root/"out.feedback.jsonl").exists())
 
 
+    def test_predictive_gesture_tokenizer(self):
+        from gesture_tokenizer import GestureTokenizer
+        torch.manual_seed(41)
+        m=GestureTokenizer(block=8,dim=8,rank=4,width=64,layers=2,horizons=[1,2,4])
+        with torch.no_grad():m.target_basis.copy_(torch.linalg.qr(torch.randn(64,4)).Q)
+        x=torch.randn(2,80,8)
+        changed=x.clone();changed[:,40:]+=10
+        self.assertTrue(torch.allclose(m.encode(x)[:,:5],m.encode(changed)[:,:5],atol=1e-6))
+        c=m.encode(x)
+        self.assertEqual(tuple(c.shape),(2,10,4))
+        self.assertEqual(tuple(m.guide(c).shape),tuple(x.shape))
+        loss,terms=m.objective(x,.5)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters()))
+        self.assertGreater(float(m.predict[0].weight.grad.abs().sum()),0.)
+        self.assertGreater(float(m.pool[-1].weight.grad.abs().sum()),0.)
+
     def test_causal_event_planner(self):
         from autoregressive_prior import Planner,render_detail,ContiguousWindows
         from hierarchical_prior import Hierarchy
