@@ -234,7 +234,7 @@ def train(a):
     torch.set_float32_matmul_precision("high")
     seconds=h.block*asmr.HOP/asmr.SR
     n=max(4,math.ceil(a.seconds/seconds))
-    horizons=sorted(set(max(1,round(s/seconds)) for s in (1,3,10,30,100,300) if s<=a.seconds))
+    horizons=sorted({1,*[max(1,round(s/seconds)) for s in (3,10,30,100,300) if round(s/seconds)<n-1]})
     config=dict(rank=h.rank,width=a.width,layers=a.layers,horizons=horizons)
     rows=m["entries"];hold=set(m["holdout"])
     tr=[r for r in rows if r["source"] not in hold];va=[r for r in rows if r["source"] in hold]
@@ -328,7 +328,7 @@ def generate(a):
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="command",required=True)
     t=sub.add_parser("train");t.set_defaults(fn=train);t.add_argument("cache");t.add_argument("checkpoint")
-    t.add_argument("--seconds",type=asmr.positive,default=300);t.add_argument("--width",type=asmr.integer,default=256)
+    t.add_argument("--seconds",type=asmr.positive,default=360);t.add_argument("--width",type=asmr.integer,default=256)
     t.add_argument("--layers",type=asmr.integer,default=8);t.add_argument("--batch",type=asmr.integer,default=8)
     t.add_argument("--lr",type=asmr.positive,default=3e-4);t.add_argument("--aux-weight",type=asmr.positive,default=.3)
     t.add_argument("--steps",type=asmr.integer);t.add_argument("--minutes",type=asmr.positive)
