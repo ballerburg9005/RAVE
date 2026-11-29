@@ -34,7 +34,7 @@ def main():
         raise ValueError("Source checkpoint/refinement/cache mismatch")
     ae=asmr.build_codec(base["settings"]["config"]).to(a.device).eval().requires_grad_(False)
     ae.load_state_dict(base["model"]);asmr.geometry(ae.sr,ae.hop,ae.dim)
-    baseline_decoder={k:v.cpu() for k,v in ae.decoder.state_dict().items()}
+    baseline_decoder={k:v.detach().cpu().clone() for k,v in ae.decoder.state_dict().items()}
     hop=ae.hop;sr=ae.sr
     alignment=16*math.prod(RATIOS[sr])
     original_n=math.ceil(base["settings"]["seconds"]*sr/alignment)*alignment
