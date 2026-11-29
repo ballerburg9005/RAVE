@@ -29,7 +29,7 @@ from prior_utils import EMA, flow_times, validate_flow, temporal_features, valid
 from flow_transformer import FlowTransformer
 from previews import choose_clips
 from acoustic_diagnostics import diagnose_pair
-from codec_audit import quick_probe, latent_oracle, synthetic_suite, transient_fingerprint
+from codec_audit import quick_probe, latent_oracle, synthetic_suite, transient_fingerprint, microtransient_metrics
 from latent_probe import analyze as analyze_latent_readout
 from refinement import MultiScaleCritic, HQCritic, refine_update
 import torch.nn.functional as F
@@ -1519,7 +1519,7 @@ def capacity_test(a):
             if step==0:write_audio(out/(label+".reference.wav"),ref)
             write_audio(out/(label+f".step-{step}.wav"),rec)
             rows.append(dict(meta,metrics=audio_metrics(ref,rec,SR),
-                transient=transient_fingerprint(ref,rec,SR),objective=float(lossfn(x,y))))
+                transient=transient_fingerprint(ref,rec,SR),microtransient=microtransient_metrics(ref,rec,SR),objective=float(lossfn(x,y))))
         reports.append(dict(step=step,clips=rows))
         atomic_json(out/"report.json",dict(kind="capacity-overfit-v1",cache=fingerprint,config=ae.config,
             seed=a.seed,train_sources=sorted({r["source"] for r in tr}),holdout=sorted({r["source"] for r in va}),
