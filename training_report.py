@@ -120,6 +120,9 @@ def audio_snapshot(root):
     from acoustic_diagnostics import diagnose_pair, event_evidence
     from evaluation import audio_metrics
     files={};details=[];size=0
+    cache_path=root/"runs"/".report-audio-cache.json"
+    previous=read_json(cache_path)
+    cached={}
     folders=sorted((root/"runs").glob("*-samples"),key=lambda p:p.stat().st_mtime,reverse=True)
     for folder in folders:
         pairs=pair_paths(folder)
@@ -143,12 +146,26 @@ def audio_snapshot(root):
                 cost=sum(map(len,blobs.values()))
                 if size+cost>MAX_AUDIO_BYTES: break
                 hop=read_json(folder/"preview-latest.json").get("hop") or {12000:512,24000:1024,48000:2048}[sr]
-                detail=dict(clip=tag,kind=kind,step=step,sample_rate=sr,seconds=len(x)/sr,run=folder.name,
-                            uploaded_seconds=min(len(x),max_frames)/sr,metrics=audio_metrics(x,y,sr),diagnostics=diagnose_pair(x,y,sr,hop),event_evidence=event_evidence(x,y,sr))
+                key=json.dumps([str(ref),str(rec),ref.stat().st_size,ref.stat().st_mtime_ns,rec.stat().st_size,rec.stat().st_mtime_ns,hop,sr,max_frames,step,kind,tag],separators=(",",":"))
+                detail=previous.get(key)
+                if detail is None:
+                    print(f"  Analyzing {folder.name} {tag} (step {step})",flush=True)
+                    detail=dict(clip=tag,kind=kind,step=step,sample_rate=sr,seconds=len(x)/sr,run=folder.name,
+                                uploaded_seconds=min(len(x),max_frames)/sr,metrics=audio_metrics(x,y,sr),diagnostics=diagnose_pair(x,y,sr,hop),event_evidence=event_evidence(x,y,sr))
+                else:print(f"  Reusing analysis for {folder.name} {tag} (step {step})",flush=True)
+                cached[key]=detail
                 files.update(blobs);size+=cost;details.append(detail)
             except (OSError,ValueError,RuntimeError) as e:
                 print(f"Skipping incomplete audio pair: {type(e).__name__}",file=sys.stderr)
         if details: break
+    if cached:
+        tmp=cache_path.with_name(cache_path.name+f".{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(cached,allow_nan=False))
+            tmp.replace(cache_path)
+        except (OSError,ValueError) as e:
+            print(f"Cannot cache audio analysis: {e}",file=sys.stderr,flush=True)
+            tmp.unlink(missing_ok=True)
     return files,details
 
 def push_tree(remote,branch,files,replace=False):
