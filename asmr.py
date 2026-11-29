@@ -1489,6 +1489,28 @@ def capacity_test(a):
         raise ValueError("Increase --seconds or reduce --score-seconds to cover valid context")
     tr,va=split_entries(m["entries"],n,a.seed)
     selected=choose_clips(a.cache,tr,n,a.clips,a.seed+991)
+    if a.transient_challenge:
+        # The scored center must actually contain the events under test.
+        # Selection uses source PCM only, identical across architectures.
+        candidates=choose_clips(a.cache,tr,n,a.clips*8,a.seed+991)
+        start=(n-score_n)//2
+        def rank(item):
+            clip,meta=item
+            x=clip[:,start:start+score_n].T
+            q=microtransient_metrics(x,x,SR)
+            return sum(v["reference_sub_half_ms_events"] for v in q),sum(v["reference_events"] for v in q)
+        ranked=sorted(candidates,key=rank,reverse=True)
+        selected=[];used=set()
+        for item in ranked:
+            if len(selected)>=a.clips:break
+            if item[1]["source"] not in used:
+                selected.append(item);used.add(item[1]["source"])
+        for item in ranked:
+            if len(selected)>=a.clips:break
+            if not any(item is v for v in selected):selected.append(item)
+        print("Transient challenge source event counts:",[rank(v) for v in selected],flush=True)
+        if not selected or sum(rank(v)[0] for v in selected)==0:
+            raise ValueError("No sub-0.5ms source events in candidate excerpts; use a more transient-rich PCM cache")
     if not selected:raise ValueError("No eligible clips")
     out=Path(a.output)
     if out.exists() and any(out.iterdir()) and not a.resume:raise ValueError("Use a new capacity-test directory or --resume")
@@ -1506,6 +1528,7 @@ def capacity_test(a):
     step=0
     state_path=out/"capacity-state.pt"
     settings=dict(config=ae.config,cache=fingerprint,seed=a.seed,seconds=a.seconds,score_seconds=a.score_seconds,clips=a.clips,batch=a.batch,lr=a.lr)
+    if a.transient_challenge:settings["transient_challenge"]=True
     @torch.no_grad()
     def snapshot(step):
         ae.eval()
@@ -1524,7 +1547,7 @@ def capacity_test(a):
         atomic_json(out/"report.json",dict(kind="capacity-overfit-v1",cache=fingerprint,config=ae.config,
             seed=a.seed,train_sources=sorted({r["source"] for r in tr}),holdout=sorted({r["source"] for r in va}),
             crop_seconds=n/SR,score_seconds=score_n/SR,latent_frames_per_second=SR/HOP,
-            structure_only=True,snapshots=reports))
+            structure_only=True,transient_challenge=a.transient_challenge,snapshots=reports))
         print(f"Overfit step {step}: mean training objective {np.mean([r['objective'] for r in rows]):.5f}",flush=True)
     if a.resume:
         ck=torch.load(state_path,map_location="cpu",weights_only=True)
@@ -1845,6 +1868,7 @@ def main():
     q.add_argument("--steps",type=integer)
     q.add_argument("--minutes",type=positive,help="Wall-time budget for this invocation")
     q.add_argument("--resume",action="store_true")
+    q.add_argument("--transient-challenge",action="store_true",help="Select source excerpts with verified sparse sub-millisecond pulses")
     q.add_argument("--seconds",type=positive,default=6)
     q.add_argument("--score-seconds",type=positive,default=1)
     q.add_argument("--clips",type=integer,default=4)
