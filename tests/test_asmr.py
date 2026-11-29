@@ -322,6 +322,8 @@ class Tests(unittest.TestCase):
             class Recorder:
                 def __init__(self): self.tracks={}
                 def audio(self,tag,x,sr,step): self.tracks[tag]=x
+                def audio_pair(self,tag1,x,tag2,y,sr,step):
+                    self.audio(tag1,x,sr,step);self.audio(tag2,y,sr,step);return 1.
                 def scalars(self,*args,**kwargs): pass
             m=Recorder()
             with patch("asmr.panel_selection",return_value=clips),patch("asmr.encode_blocks",side_effect=lambda ae,x:x),patch("asmr.decode_blocks",side_effect=lambda ae,z:z.T*.5):
@@ -599,7 +601,21 @@ class Tests(unittest.TestCase):
             self.assertEqual(e.Scalars("train/loss")[0].value,.5)
             import io
             x,sr=sf.read(io.BytesIO(e.Audio("audio/reference")[0].encoded_audio_string),always_2d=True)
-            self.assertEqual((x.shape,sr),((240,2),12000))
+            self.assertEqual((x.shape,sr),((960,2),48000))
+            self.assertLess(float(np.max(np.abs(x))),1e-4)
+            from training_report import tb_scalars
+            self.assertEqual(tb_scalars(Path(d)/"tensorboard"/"run")["train/loss"],[[3,.5]])
+            # A large audio record must not prevent the following scalar
+            # from being read, and resumed events purge obsolete steps.
+            m=Monitor(path,resume_step=3)
+            m.audio("audio/generated",np.zeros((12000,2),np.float32),12000,4)
+            m.scalars(4,**{"train/loss":.25})
+            m.scalars(5,**{"train/loss":.125})
+            m.close()
+            m=Monitor(path,resume_step=4)
+            m.scalars(5,**{"train/loss":.0625})
+            m.close()
+            self.assertEqual(tb_scalars(Path(d)/"tensorboard"/"run")["train/loss"],[[3,.5],[4,.25],[5,.0625]])
 
     def test_eta(self):
         with patch("progress.time.monotonic",return_value=100):
