@@ -737,6 +737,11 @@ def train_codec(a):
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
     lossfn=build_loss(ae)
     spatialfn=SpatialLoss(SR).to(a.device)
+    if a.phase_weight is None:a.phase_weight=float(resume_ck.get("phase_weight",0.)) if resume_ck is not None else 0.
+    if not math.isfinite(a.phase_weight) or a.phase_weight<0 or (a.phase_weight and not a.structure_only):
+        raise ValueError("Phase-sensitive probe requires nonnegative weight and structure-only codec")
+    if resume_ck is not None and a.phase_weight!=resume_ck.get("phase_weight",0.):
+        raise ValueError("Use --init-from to change phase weight")
     if a.beta is None: a.beta=.005 if isinstance(ae,HQCodec) else 1e-4
     warmup=(20000 if ae.fidelity else 10000) if isinstance(ae,HQCodec) else 1000
     opt=torch.optim.AdamW(ae.parameters(),lr=a.lr if a.lr is not None else (1e-4 if isinstance(ae,HQCodec) else 3e-4))
@@ -797,7 +802,7 @@ def train_codec(a):
     print(f"Effective learning rate: {opt.param_groups[0]['lr']:.6g}",flush=True)
     def checkpoint():
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",config=config,cache=fingerprint,seed=a.seed,
-            crop=n,batch=a.batch,beta=a.beta,structure_only=a.structure_only,stochastic_warmup=stochastic_warmup,stochastic_scale=stochastic_ramp(step,stochastic_warmup),beta_origin=beta_origin,lr_schedule=schedule,spatial_weight=a.spatial_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
+            crop=n,batch=a.batch,beta=a.beta,structure_only=a.structure_only,stochastic_warmup=stochastic_warmup,stochastic_scale=stochastic_ramp(step,stochastic_warmup),beta_origin=beta_origin,lr_schedule=schedule,spatial_weight=a.spatial_weight,phase_weight=a.phase_weight,parent_hash=parent_hash,init_step=init_step,degradation_hash=degradation_hash,degrade_prob=a.degrade_prob,holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     print(f"Codec: {config}; hop={HOP}; crop={n/SR:.3f}s; parameters={sum(p.numel() for p in ae.parameters()):,}; files={len({r['source'] for r in tr})}/{len({r['source'] for r in va})}",flush=True)
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
@@ -825,13 +830,24 @@ def train_codec(a):
         spatial_x,spatial_y=(lossfn.crop(x),lossfn.crop(y)) if isinstance(ae,HQCodec) else (x,y)
         spatial,spatial_terms=spatialfn(spatial_x,spatial_y) if a.spatial_weight else (recon.new_zeros(()),{})
         loss=recon+a.spatial_weight*spatial+(0. if a.structure_only else a.beta*min(1,(step+beta_origin+1)/warmup))*kl
+        if a.phase_weight:
+            # Signed sample and signed slope errors, normalized against
+            # per-recording energy (shared across ears). Retain all original
+            # spectral/transient supervision; no signal filtering.
+            target=spatial_x.float(); pred=spatial_y.float()
+            def relative_mse(u,v):
+                power=u.square().mean((1,2)).detach().clamp_min(1e-8)
+                return ((u-v).square().mean((1,2))/power).mean()
+            phase=.5*(relative_mse(target,pred)+relative_mse(target.diff(dim=-1),pred.diff(dim=-1)))
+            loss=loss+a.phase_weight*phase
+        else:phase=recon.new_zeros(())
         if not torch.isfinite(loss): raise RuntimeError("Nonfinite loss")
         loss.backward()
         grad=nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
         opt.step();step+=1
         eta=progress.report(step,a.every,last_save,preview_interval=a.validation_minutes*60)
         if step==initial_step+1 or step%a.log_every==0 or eta is not None:
-            monitor.scalars(step,**{"train/loss":loss.item(),"train/recon":recon.item(),"train/kl":kl.item(),"train/lr":opt.param_groups[0]["lr"]})
+            monitor.scalars(step,**{"train/loss":loss.item(),"train/recon":recon.item(),"train/kl":kl.item(),"train/lr":opt.param_groups[0]["lr"],"train/phase_error":phase.item(),"train/phase_weight":a.phase_weight})
             if a.spatial_weight: monitor.scalars(step,**{"spatial/train_"+k:v.item() for k,v in spatial_terms.items()})
             monitor.scalars(step,**{"train/gradient_norm":grad.item(),"train/beta_effective":0. if a.structure_only else a.beta*min(1,(step+beta_origin)/warmup)})
             if hq:
@@ -1871,6 +1887,7 @@ def main():
     q.add_argument("--degraded",help="Optional paired lossy-codec degradation cache")
     q.add_argument("--degrade-prob",type=float,default=.35)
     q.add_argument("--spatial-weight",type=float,default=0.,help="Optional extra local binaural loss; use --init-from for an A/B fork")
+    q.add_argument("--phase-weight",type=float,help="Extra normalized signed waveform and slope MSE for deterministic A/B probe; default 0, retained on resume")
     q.add_argument("--init-from",help="Start new codec run from matching existing weights with fresh optimizer")
     q.add_argument("--init-capacity",help="Fork deterministic capacity weights into random-window corpus training on the same PCM cache and split")
     q.add_argument("--structure-only",action="store_true",help="HQ deterministic representation bootstrap: bypass posterior and decoder noise, no KL; later fork with --init-from")
