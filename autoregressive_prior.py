@@ -314,10 +314,16 @@ def train(a):
         asmr.append_log(a.checkpoint,metrics)
         print(f"step={step} next-event val={float(v):.5f} future val={float(f):.5f}",flush=True)
         window=hck["frames"]//h.block
-        p=ema.model.plan(window,n,a.preview_steps,a.seed+5,a.device)
-        x=render_detail(h,p,window,max(1,window//3),a.detail_steps,a.seed+6)
+        overlap=max(1,window//3)
+        requested=math.ceil(a.preview_seconds/seconds)
+        full=window+math.ceil(max(0,requested-window)/(window-overlap))*(window-overlap)
+        p=ema.model.plan(full,n,a.preview_steps,a.seed+5,a.device)
+        x=render_detail(h,p,window,overlap,a.detail_steps,a.seed+6)[:requested*h.block]
+        monitor.scalars(step,**{"generated_latents/"+k:v for k,v in temporal_features(x[None],asmr.SR/asmr.HOP).items()})
+        monitor.scalars(step,**{"reference_events/"+k:v for k,v in temporal_features(fixed,1/seconds).items()})
+        monitor.scalars(step,**{"generated_events/"+k:v for k,v in temporal_features(p[None,:requested],1/seconds).items()})
         z=(x*std+mean).T.cpu().numpy()
-        y=asmr.decode_blocks(ae,z)
+        y=asmr.decode_blocks(ae,z)[:round(a.preview_seconds*asmr.SR)]
         out=Path(a.checkpoint).parent/(Path(a.checkpoint).stem+"-samples")
         asmr.write_audio(out/f"step-{step}.wav",y);monitor.audio("audio/generated",y,asmr.SR,step)
     try:
@@ -370,6 +376,7 @@ def main():
     t.add_argument("--lr",type=asmr.positive,default=3e-4);t.add_argument("--aux-weight",type=asmr.positive,default=.3)
     t.add_argument("--steps",type=asmr.integer);t.add_argument("--minutes",type=asmr.positive)
     t.add_argument("--every",type=asmr.integer,default=2000);t.add_argument("--preview-steps",type=asmr.integer,default=16)
+    t.add_argument("--preview-seconds",type=asmr.positive,default=120)
     t.add_argument("--resume",action="store_true");t.add_argument("--no-tensorboard",action="store_true")
     g=sub.add_parser("generate");g.set_defaults(fn=generate);g.add_argument("checkpoint");g.add_argument("output")
     g.add_argument("--seconds",type=asmr.positive,default=360);g.add_argument("--steps",type=asmr.integer,default=32)
