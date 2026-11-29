@@ -1075,7 +1075,8 @@ def prepare(a):
     m,fingerprint=manifest(a.input,"pcm-v1")
     ck=torch.load(a.codec,map_location="cpu",weights_only=True)
     if file_hash(a.codec)!=codec_hash: raise ValueError("Codec changed while loading; finish training or copy a stable checkpoint")
-    if ck.get("structure_only") or ck.get("stochastic_scale",1.)<1.:raise ValueError("Train the stochastic/regularized stage before preparing generative latents")
+    diagnostic=bool(ck.get("structure_only") or ck.get("stochastic_scale",1.)<1.)
+    if diagnostic and not getattr(a,"diagnostic_codec",False):raise ValueError("Train the stochastic/regularized stage before preparing generative latents, or explicitly use --diagnostic-codec for a disposable prior test")
     if ck["cache"]!=fingerprint: raise ValueError("Codec must be trained on this PCM cache to preserve held-out split")
     if m["sample_rate"]!=SR: raise ValueError("PCM rate does not match codec")
     out=Path(a.cache)
@@ -1083,6 +1084,7 @@ def prepare(a):
     final=out/"manifest.json"
     settings=dict(kind="latent-v1",sample_rate=SR,hop=HOP,dim=DIM,codec_hash=codec_hash,
                   source_cache=fingerprint,holdout=ck["holdout"],min_seconds=a.min_seconds)
+    if diagnostic:settings["diagnostic_codec"]=True
     # New manifests retain codec architecture; old partial caches remain resumable.
     if not a.resume or (not stage.exists() and not final.exists()):
         settings["codec_architecture"]=ck["config"].get("architecture","legacy")
@@ -1306,6 +1308,7 @@ def train(a):
     if a.device.startswith("cuda"):
         torch.cuda.reset_peak_memory_stats(a.device)
     m, fingerprint = read_cache(a.cache)
+    if m.get("diagnostic_codec") and not getattr(a,"diagnostic_codec",False):raise ValueError("Diagnostic cache requires --diagnostic-codec; not a production prior")
     rows=m["entries"]
     n = math.ceil(frames(a.seconds)/a.patch)*a.patch
     tr, va = split_entries(rows,n,a.seed,set(m["holdout"]))
@@ -1349,7 +1352,7 @@ def train(a):
         save_checkpoint(a.checkpoint, dict(config=config,frames=n,cache=fingerprint,
             mean=mean.cpu(),std=std.cpu(),model=model.state_dict(),optimizer=opt.state_dict(),
             ema=ema.state_dict(),ema_decay=a.ema_decay,time_distribution=a.time_distribution,
-            sample_rate=SR,hop=HOP,dim=DIM,codec_hash=m["codec_hash"],
+            sample_rate=SR,hop=HOP,dim=DIM,codec_hash=m["codec_hash"],diagnostic_codec=bool(m.get("diagnostic_codec",False)),
             step=step,seed=a.seed,batch=a.batch,window_rng=train_set.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     preview=None
@@ -1928,6 +1931,7 @@ def main():
     q.add_argument("input"); q.add_argument("cache")
     q.add_argument("--codec",required=True)
     q.add_argument("--min-seconds",type=positive,default=15)
+    q.add_argument("--diagnostic-codec",action="store_true",help="Explicitly allow a frozen unfinished codec for disposable prior tests")
     q.add_argument("--resume",action="store_true",help="Continue partially prepared latent cache")
     q = command("train",train)
     q.add_argument("cache"); q.add_argument("checkpoint")
@@ -1935,6 +1939,7 @@ def main():
     q.add_argument("--steps",type=integer,help="Optional absolute update limit; default: train until stopped")
     q.add_argument("--minutes",type=positive,help="Optional wall-time limit; default: none")
     q.add_argument("--prior-arch",choices=["legacy","dit"])
+    q.add_argument("--diagnostic-codec",action="store_true",help="Explicitly allow a diagnostic latent cache")
     q.add_argument("--width",type=integer)
     q.add_argument("--layers",type=integer)
     q.add_argument("--patch",type=integer,default=4)
