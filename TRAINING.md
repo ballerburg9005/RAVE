@@ -579,3 +579,47 @@ and original-loss control forks. Grid weight 4 is exploratory, not tuned.
 Original validation loss is unchanged. The grid weight is saved in the
 checkpoint and restored on resume. The penalty can be zero even when
 reconstruction is inaccurate, so retain all other fidelity objectives.
+
+
+## Unattended full-corpus 48 kHz money run
+
+```bash
+git pull && python overnight48.py --hours 10
+```
+
+Uses the full `pcm48` cache (creates it from `~/ASMR` at 48 kHz
+only if absent). Requires CUDA and at least eight independent eligible
+recordings. Existing partial PCM caches are not overwritten. The driver
+uses existing matched micro-phase and micro-grid probes or runs the
+missing short grid probe if possible. It accepts the grid penalty only
+when modulation improves without excessive loss of SNR, spectral or
+spatial accuracy; otherwise it uses the phase-only objective.
+It starts the full-width deterministic dual-rate codec **fresh**, with
+the complete corpus split by recording, rather than inheriting the
+small fitted capacity test. The latent geometry stays 128 slow plus
+16 fast coordinates per 64 samples (384 packed coordinates per 1024
+samples). No denoising, quantization changes, stochastic excitation or
+automatic adversarial stage.
+
+The driver saves `runs/money48.pt` (latest/resumable),
+`runs/money48-selected.pt` (immutable at each selection, best among
+completed segment endpoints according to the documented heuristic),
+`runs/money48/report.json`, and matched previews under
+`runs/money48-samples`. It resumes on a subsequent identical invocation
+with a new time budget. It stops on low disk, two large validation
+regressions or persistent severe stalled grid artifacts; these are
+heuristics rather than guarantees of perceptual quality. The 10-hour
+budget includes the optional grid probe but not missing-cache ingestion
+or final report publication, and checkpoints/validation can overrun
+the boundary slightly. Numeric-only telemetry is enabled and sent to
+the training-report branch during training and at completion.
+
+The continuous multirate transformer can learn deterministic encoded
+latents; it does not intrinsically require a VAE's stochastic synthesis
+branch. After listening and selecting a stable codec, copy it to a new
+frozen checkpoint before using `prepare --diagnostic-codec` and
+`multirate_transformer.py train --latent-cache`. The current preparation
+flag explicitly acknowledges that stochastic training was not performed;
+it is not a perceptual quality certification. Never resume codec training
+on the exact file referenced by a prepared latent cache. Do not start
+prior training automatically from a poorly reconstructing codec.
