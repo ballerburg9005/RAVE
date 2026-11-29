@@ -5,6 +5,26 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+def browser_audio(x,sr):
+    """Playback-only high-quality stereo resampling; never changes source WAVs."""
+    from scipy.signal import resample_poly
+    from math import gcd
+    x=np.asarray(x,dtype=np.float32)
+    if x.ndim==1:x=x[:,None]
+    if x.ndim!=2 or x.shape[1] not in (1,2) or not np.isfinite(x).all():
+        raise ValueError("Expected finite mono or stereo audio")
+    target=48000
+    if sr!=target:
+        g=gcd(sr,target)
+        x=resample_poly(x,target//g,sr//g,axis=0,window=("kaiser",12.0))
+    return x,target
+
+
+def browser_gain(*tracks):
+    # One common gain across paired tracks, including intersample peaks.
+    return min(1.,.999/max(1e-12,*(float(np.abs(x).max()) for x in tracks)))
+
+
 class Monitor:
     def __init__(self,checkpoint,resume_step=0,enabled=True,logdir=None):
         self.writer=None
@@ -45,9 +65,7 @@ class Monitor:
                 if paired is not None and paired.exists():
                     original,rate=sf.read(paired,always_2d=True,dtype="float32")
                     if original.shape!=x.shape or rate!=sr: continue
-                    gain=1/max(1.,float(np.abs(original).max()),float(np.abs(x).max()))
-                    self.audio("audio/reference",original*gain,sr,step)
-                    self.audio("audio/reconstruction",x*gain,sr,step)
+                    self.audio_pair("audio/reference",original,"audio/reconstruction",x,sr,step)
                 elif not ref.exists():
                     self.audio("audio/generated",x,sr,step)
             self.writer.flush()
@@ -58,14 +76,26 @@ class Monitor:
             if v is not None: self.writer.add_scalar(tag,float(v),step)
 
     def audio(self,tag,x,sr,step):
-        if self.writer is None: return
+        if self.writer is None:return
+        x,rate=browser_audio(x,sr)
+        self._audio_pcm(tag,x*browser_gain(x),rate,step)
+
+    def audio_pair(self,tag1,x,tag2,y,sr,step):
+        if self.writer is None:return
+        x,rate=browser_audio(x,sr);y,_=browser_audio(y,sr)
+        gain=browser_gain(x,y)
+        self._audio_pcm(tag1,x*gain,rate,step)
+        self._audio_pcm(tag2,y*gain,rate,step)
+
+    def _audio_pcm(self,tag,x,sr,step):
         from tensorboard.compat.proto.summary_pb2 import Summary
-        # SummaryWriter.add_audio typically assumes mono. Encode an actual
-        # interleaved stereo WAV for the TensorBoard audio plugin instead.
-        x=np.asarray(x,dtype=np.float32)
-        if x.ndim==1: x=x[:,None]
+        # 48 kHz interleaved PCM16 is widely browser compatible. Deterministic
+        # TPDF dither avoids correlated quantization distortion at quiet levels.
+        rng=np.random.default_rng(0)
+        dither=(rng.random(x.shape,dtype=np.float32)-rng.random(x.shape,dtype=np.float32))/32768.
+        pcm=np.clip(np.rint((x+dither)*32768),-32768,32767).astype(np.int16)
         buf=io.BytesIO()
-        sf.write(buf,np.clip(x,-1,1),sr,format="WAV",subtype="PCM_16")
+        sf.write(buf,pcm,sr,format="WAV",subtype="PCM_16")
         audio=Summary.Audio(sample_rate=sr,num_channels=x.shape[1],length_frames=x.shape[0],
                             encoded_audio_string=buf.getvalue(),content_type="audio/wav")
         self.writer.file_writer.add_summary(Summary(value=[Summary.Value(tag=tag,audio=audio)]),step)
@@ -76,3 +106,27 @@ class Monitor:
 
     def close(self):
         if self.writer is not None: self.writer.close()
+
+
+def main():
+    """Re-export an existing exact disk preview without restarting training."""
+    import argparse
+    p=argparse.ArgumentParser(description=main.__doc__)
+    p.add_argument("wav",type=Path)
+    p.add_argument("--reference",type=Path)
+    p.add_argument("--step",type=int,default=0)
+    p.add_argument("--logdir",type=Path,required=True)
+    a=p.parse_args()
+    if a.logdir.exists() and any(a.logdir.iterdir()):p.error("Use a new empty audio comparison logdir")
+    x,sr=sf.read(a.wav,always_2d=True,dtype="float32")
+    m=Monitor(a.wav,logdir=a.logdir)
+    try:
+        if a.reference:
+            ref,rate=sf.read(a.reference,always_2d=True,dtype="float32")
+            if ref.shape!=x.shape or rate!=sr:raise ValueError("Reference must match geometry")
+            m.audio_pair("audio/reference",ref,"audio/reconstruction",x,sr,a.step)
+        else:m.audio("audio/generated",x,sr,a.step)
+    finally:m.close()
+
+
+if __name__=="__main__":main()
