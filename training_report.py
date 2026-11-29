@@ -294,7 +294,7 @@ def publish(remote="origin",metrics_only=False):
         for key in ("snapshots","reports"):
             if isinstance(summary.get(key),list) and len(summary[key])>2:
                 summary[key]=[summary[key][0],summary[key][-1]]
-        files[f"evaluations/{name}.json"]=(json.dumps(summary,separators=(",",":"),allow_nan=False)+"\n").encode()
+        files[f"evaluation-{name}.json"]=(json.dumps(summary,separators=(",",":"),allow_nan=False)+"\n").encode()
     push_tree(remote,BRANCH,files)
     print(f"Training report published: {len(report['runs'])} runs ({len(raw)//1024} KiB)",flush=True)
 
