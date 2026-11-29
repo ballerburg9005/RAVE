@@ -19,7 +19,7 @@ class Progress:
         self.last_time=time.monotonic()
         self.rate=None
 
-    def report(self,step,every=None,last_save=None,force=False,now=None):
+    def report(self,step,every=None,last_save=None,force=False,now=None,preview_interval=300):
         now=time.monotonic() if now is None else now
         dt=now-self.last_time
         if not force and dt<self.interval: return None
@@ -39,7 +39,7 @@ class Progress:
             if self.goal is not None:next_step=min(self.goal,next_step)
             preview_eta=(next_step-step)/self.rate if self.rate else None
             if last_save is not None:
-                timed=max(0,last_save+300-now)
+                timed=max(0,last_save+preview_interval-now)
                 preview_eta=min(timed,preview_eta) if preview_eta is not None else timed
             if finish_eta is not None and preview_eta is not None and preview_eta>finish_eta:
                 preview_eta=None
