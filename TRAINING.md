@@ -501,3 +501,26 @@ establish corpus generalization. Resume using the same settings plus
 `--resume`. Listen for metallic ringing, broadband artificial texture,
 and preservation of the original sub-millisecond events; a GAN may
 improve texture while worsening waveform metrics or vice versa.
+
+
+## Disposable end-to-end flow test on a deterministic corpus codec
+
+After a short random-window codec run, stop it or copy a stable checkpoint.
+Do not use the four-excerpt capacity checkpoint for this test. The explicitly
+opted-in diagnostic cache is not a production latent cache; this bypasses
+only the stochastic-stage eligibility check, not the cache/codec/split checks.
+
+```bash
+cp runs/micro-generalization.pt runs/micro-generalization-frozen.pt
+python asmr.py prepare pcm48-test lat48-micro-probe --codec runs/micro-generalization-frozen.pt --diagnostic-codec
+python asmr.py train lat48-micro-probe runs/micro-flow-probe.pt --codec runs/micro-generalization-frozen.pt --diagnostic-codec --prior-arch dit --seconds 12 --patch 1 --width 384 --layers 6 --batch 4 --minutes 45 --every 2000 --preview-steps 32
+python asmr.py evaluate-prior lat48-micro-probe runs/micro-flow-probe.pt runs/micro-flow-listen --codec runs/micro-generalization-frozen.pt --clips 3 --steps 48 --solver heun
+```
+
+All 384 latent coordinates enter a single token at 46.875 Hz; no
+quantization or discarded fast coordinates. This is a short-context
+rectified-flow baseline only, not a replacement for the causal
+multi-rate transformer. Keep the frozen checkpoint unchanged if resuming.
+The training budget does not include cache preparation/evaluation.
+Codec-reference, freely generated, shuffled and real-prefix continuation
+previews distinguish codec fidelity from failures of prior sampling.
