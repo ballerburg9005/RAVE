@@ -101,7 +101,7 @@ class CausalBlock(nn.Module):
 
 
 class Planner(nn.Module):
-    def __init__(self,rank,width,layers,horizons):
+    def __init__(self,rank,width,layers,horizons,forecast=False):
         super().__init__()
         if width<64 or width%64:raise ValueError("Planner width must be a multiple of 64")
         self.rank=rank;self.width=width;self.horizons=tuple(horizons)
@@ -115,6 +115,7 @@ class Planner(nn.Module):
                                         nn.Linear(2*width,2*width),nn.SiLU(),nn.Linear(2*width,rank))
         nn.init.zeros_(self.velocity_head[-1].weight);nn.init.zeros_(self.velocity_head[-1].bias)
         self.future=nn.ModuleList(nn.Sequential(nn.Linear(width,width),nn.SiLU(),nn.Linear(width,2*rank)) for _ in horizons)
+        self.forecast=nn.Embedding(len(horizons),width) if forecast else None
 
     def states(self,history):
         # state[i] sees tokens strictly BEFORE i. Last state predicts next.
@@ -130,6 +131,10 @@ class Planner(nn.Module):
         b,n,d=c.shape
         state=self.states(c[:,:-1])
         t=torch.rand((b,n),device=c.device,generator=generator)
+        if self.forecast is not None:
+            # Half of training draws concentrate at high noise, where the
+            # history must supply information instead of the noisy target.
+            t=torch.where(torch.rand((b,n),device=c.device,generator=generator)<.5,.75+.25*t,t)
         z=torch.randn(c.shape,device=c.device,generator=generator)
         v=self.velocity(state,c*(1-t[...,None])+z*t[...,None],t)
         next_loss=(v.float()-(z-c)).square().mean()
@@ -139,13 +144,27 @@ class Planner(nn.Module):
         c=c.float()
         cs=F.pad(c.cumsum(1),(0,0,1,0))
         sq=F.pad(c.square().cumsum(1),(0,0,1,0))
-        for h,head in zip(self.horizons,self.future):
+        for i,(h,head) in enumerate(zip(self.horizons,self.future)):
             if h>n:continue
             avg=(cs[:,h:]-cs[:,:-h])/h
             rms=((sq[:,h:]-sq[:,:-h])/h).clamp_min(1e-8).sqrt()
             target=torch.cat((avg,rms),-1)
             pred=head(state[:,:n-h+1]).float()
-            future_losses.append((pred-target).square().mean())
+            term=(pred-target).square().mean()
+            if self.forecast is not None and h>1:
+                # Predict an actual future event, not only its average or RMS.
+                # Same conditional flow head, explicit horizon conditioning.
+                # Randomly sample up to 32 valid causal positions per horizon.
+                count=min(32,n-h+1)
+                pos=torch.randperm(n-h+1,device=c.device,generator=generator)[:count]
+                target_event=c[:,pos+h-1]
+                eps=torch.randn(target_event.shape,device=c.device,generator=generator)
+                time=.75+.25*torch.rand((b,count),device=c.device,generator=generator)
+                noisy=target_event*(1-time[...,None])+eps*time[...,None]
+                context=state[:,pos]+self.forecast.weight[i]
+                direct=self.velocity(context,noisy,time)
+                term=term+(direct.float()-(eps-target_event)).square().mean()
+            future_losses.append(term)
         return next_loss,torch.stack(future_losses).mean()
 
     @torch.inference_mode()
@@ -169,19 +188,33 @@ class Planner(nn.Module):
     @torch.no_grad()
     def history_test(self,c,recent,seed):
         b,n,d=c.shape
-        history=c[:,:-1];target=c[:,-1]
-        if history.shape[1]<=recent+1:return None
-        old=history.shape[1]-recent
-        disrupted=torch.cat((history[:,:old].flip(1),history[:,old:]),1)
-        t=torch.full((b,),.95,device=c.device)
+        if n<=recent+3:return None
         g=torch.Generator(device=c.device).manual_seed(seed)
-        noise=torch.randn(target.shape,device=c.device,generator=g)
-        x=target*.05+noise*.95
-        def err(hist):
-            h=self.states(hist)[:,-1]
-            return (self.velocity(h,x,t).float()-(noise-target)).square().mean()
-        good=err(history);bad=err(disrupted)
-        return float(good),float(bad),float(bad-good)
+        scores=[]
+        # Several held-out target positions, rather than one endpoint.
+        positions=sorted(set(round(v) for v in torch.linspace(max(recent+2,n//2),n-1,4).tolist()))
+        for end in positions:
+            history=c[:,:end];target=c[:,end]
+            old=history.shape[1]-recent
+            if old<2:continue
+            # Permute 4-event blocks (local order retained inside blocks)
+            # while preserving the entire recent suffix.
+            chunks=list(history[:,:old].split(4,dim=1))
+            if len(chunks)>1:
+                order=torch.randperm(len(chunks),device=c.device,generator=g).tolist()
+                if order==list(range(len(chunks))):order=order[1:]+order[:1]
+                past=torch.cat([chunks[i] for i in order],1)
+            else:past=history[:,:old].flip(1)
+            disrupted=torch.cat((past,history[:,old:]),1)
+            t=torch.full((b,),.95,device=c.device)
+            noise=torch.randn(target.shape,device=c.device,generator=g)
+            x=target*.05+noise*.95
+            def err(hist):
+                h=self.states(hist)[:,-1]
+                return (self.velocity(h,x,t).float()-(noise-target)).square().mean()
+            good=err(history);bad=err(disrupted)
+            scores.append(torch.stack((good,bad,bad-good)))
+        return tuple(float(v) for v in torch.stack(scores).mean(0)) if scores else None
 
 
 @torch.inference_mode()
@@ -235,7 +268,7 @@ def train(a):
     seconds=h.block*asmr.HOP/asmr.SR
     n=max(4,math.ceil(a.seconds/seconds))
     horizons=sorted({1,*[max(1,round(s/seconds)) for s in (3,10,30,100,300) if round(s/seconds)<n-1]})
-    config=dict(rank=h.rank,width=a.width,layers=a.layers,horizons=horizons)
+    config=dict(rank=h.rank,width=a.width,layers=a.layers,horizons=horizons,forecast=not a.no_forecast)
     rows=m["entries"];hold=set(m["holdout"])
     tr=[r for r in rows if r["source"] not in hold];va=[r for r in rows if r["source"] in hold]
     sampler=ContiguousWindows(a.cache,tr,n*h.block,a.seed+1,asmr.HOP)
@@ -313,10 +346,13 @@ def generate(a):
     asmr.geometry(hck["sample_rate"],hck["hop"],hck["dim"])
     model=Planner(**ck["settings"]["config"]).to(a.device).eval();model.load_state_dict(ck["ema"])
     total=asmr.frames(a.seconds);n=math.ceil(total/h.block)
-    p=model.plan(n,ck["settings"]["context"],a.steps,a.seed,a.device,a.temperature)
     w=hck["frames"]//h.block
     overlap=max(1,min(w-1,round(a.overlap*asmr.SR/asmr.HOP/h.block)))
+    # Never give the frozen detail model an unexpectedly short final window.
+    full=w+math.ceil(max(0,n-w)/(w-overlap))*(w-overlap)
+    p=model.plan(full,ck["settings"]["context"],a.steps,a.seed,a.device,a.temperature)
     x=render_detail(h,p,w,overlap,a.detail_steps,a.seed+1)[:total]
+    p=p[:n]
     z=(x*hck["std"].to(a.device)+hck["mean"].to(a.device)).T.cpu().numpy()
     ae=asmr.load_codec(a.codec,a.device);y=asmr.decode_blocks(ae,z)[:round(a.seconds*asmr.SR)]
     out=Path(a.output);asmr.write_audio(out,y)
@@ -328,8 +364,9 @@ def generate(a):
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="command",required=True)
     t=sub.add_parser("train");t.set_defaults(fn=train);t.add_argument("cache");t.add_argument("checkpoint")
-    t.add_argument("--seconds",type=asmr.positive,default=360);t.add_argument("--width",type=asmr.integer,default=256)
-    t.add_argument("--layers",type=asmr.integer,default=8);t.add_argument("--batch",type=asmr.integer,default=8)
+    t.add_argument("--seconds",type=asmr.positive,default=360);t.add_argument("--width",type=asmr.integer,default=512)
+    t.add_argument("--layers",type=asmr.integer,default=12);t.add_argument("--batch",type=asmr.integer,default=8)
+    t.add_argument("--no-forecast",action="store_true",help="Ablation: auxiliary summary targets only")
     t.add_argument("--lr",type=asmr.positive,default=3e-4);t.add_argument("--aux-weight",type=asmr.positive,default=.3)
     t.add_argument("--steps",type=asmr.integer);t.add_argument("--minutes",type=asmr.positive)
     t.add_argument("--every",type=asmr.integer,default=2000);t.add_argument("--preview-steps",type=asmr.integer,default=16)
