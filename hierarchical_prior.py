@@ -212,7 +212,7 @@ def train(a):
             if not torch.isfinite(loss):raise RuntimeError("Nonfinite flow loss")
             loss.backward();nn.utils.clip_grad_norm_(model.parameters(),1,error_if_nonfinite=True);opt.step()
             step+=1;ema.update(model,step)
-            if step%20==0:monitor.scalars(step,**{"train/coarse":float(c),"train/detail":float(r)})
+            if step%20==0:monitor.scalars(step,**{"train/coarse":c.detach().item(),"train/detail":r.detach().item()})
             if step==initial+1 or step%a.every==0 or time.monotonic()-last>=300:
                 save();preview();last=time.monotonic()
         if step>initial:save()
