@@ -670,6 +670,7 @@ def stochastic_ramp(step,warmup):
 
 
 def train_codec(a):
+    from training_report import auto_publish
     check_checkpoint(a)
     start=time.monotonic()
     torch.manual_seed(a.seed)
@@ -882,9 +883,9 @@ def train_codec(a):
             overhead=last_save-validation_start;validation_seconds+=overhead
             monitor.scalars(step,**{"performance/validation_seconds":overhead,"performance/validation_fraction":validation_seconds/max(last_save-start,1e-6),"performance/training_crops_per_second":a.batch*(step-initial_step)/max(last_save-start-validation_seconds,1e-6)})
             print(f"Validation and preview took {overhead:.2f}s; cumulative overhead {100*validation_seconds/max(last_save-start,1e-6):.1f}%",flush=True)
+            auto_publish()
     checkpoint()
     monitor.close()
-    from training_report import auto_publish
     auto_publish(force=True)
     signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
@@ -980,6 +981,7 @@ def compare_codec_lr(a):
 
 
 def refine_codec(a):
+    from training_report import auto_publish
     check_checkpoint(a)
     if Path(a.codec).resolve()==Path(a.checkpoint).resolve(): raise ValueError("Refinement requires a new output checkpoint")
     start=time.monotonic()
@@ -1064,12 +1066,12 @@ def refine_codec(a):
                 print(f"refinement step={step} val={val:.4f}",flush=True)
                 preview_panel(a,ae,va,out,step,monitor,n)
                 last_save=time.monotonic()
+                auto_publish()
         checkpoint()
     finally:
         monitor.close()
-    from training_report import auto_publish
-    auto_publish(force=True)
         signal.signal(signal.SIGINT,previous)
+    auto_publish(force=True)
     print(f"Saved refinement checkpoint {a.checkpoint} at step {step}; compare with original codec before using",flush=True)
 
 
@@ -1305,6 +1307,7 @@ def history_cohort(cache,rows,n,seed,per_source=1):
 
 
 def train(a):
+    from training_report import auto_publish
     check_checkpoint(a)
     start = time.monotonic()
     torch.manual_seed(a.seed)
@@ -1416,9 +1419,9 @@ def train(a):
                 write_audio(out/f"step-{step}.wav",generated)
                 monitor.audio("audio/generated",generated,SR,step)
             last_save=time.monotonic()
+            auto_publish()
     checkpoint()
     monitor.close()
-    from training_report import auto_publish
     auto_publish(force=True)
     signal.signal(signal.SIGINT,previous)
     print(f"Saved {a.checkpoint} at step {step}",flush=True)
@@ -1755,6 +1758,8 @@ def evaluate_prior(a):
         solver=a.solver,sampling_steps=a.steps,flow_validation=diagnostics,history_validation=history_report,paired_continuations=continuation_pairs,whole_window=summary,
         unknown_suffix=suffix,clips=reports))
     print(f"Saved {out/'report.json'}; shuffled reference is an ordering ablation, not an audio-quality baseline")
+    from training_report import auto_publish
+    auto_publish(force=True)
 
 
 def mark(a):
