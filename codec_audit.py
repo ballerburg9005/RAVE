@@ -103,7 +103,7 @@ def microtransient_metrics(x,y,sr):
             matched_events=len(used),missing_events=int(len(pa)-len(used)),extra_events=int(len(pb)-len(used)),
             reference_positive_fraction=float((a[pa]>0).mean()) if len(pa) else None,
             reconstruction_positive_fraction=float((b[pb]>0).mean()) if len(pb) else None,
-            reference_sub_half_ms_events=sum(w<=.5 for w in original_widths),
+            reference_sub_half_ms_events=int(sum(w<=.5 for w in original_widths)),
             median_reference_width_ms=med(original_widths),median_matched_width_error_ms=med(width_errors),
             median_peak_gain_db=med(gains),median_absolute_peak_error_db=med([abs(v) for v in gains]),
             median_timing_error_ms=med(times),polarity_agreement=float(np.mean(signs)) if signs else None))

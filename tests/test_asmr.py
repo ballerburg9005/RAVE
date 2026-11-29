@@ -240,6 +240,17 @@ class Tests(unittest.TestCase):
         a=x[0].T.numpy()
         q=microtransient_metrics(a,a,48000)
         self.assertTrue(all(e["reference_events"]>0 and e["missing_events"]==0 and e["polarity_agreement"]==1 for e in q))
+        # Nonempty NumPy peak arrays previously produced np.int64 counts:
+        # capacity-test crashed at its very first JSON snapshot and could
+        # also have saved a state that weights_only=True cannot reload.
+        self.assertTrue(all(type(e["reference_sub_half_ms_events"]) is int and
+                            e["reference_sub_half_ms_events"] > 0 for e in q))
+        self.assertEqual(json.loads(json.dumps({"snapshots":[{"clips":[{"microtransient":q}]}]}))
+                         ["snapshots"][0]["clips"][0]["microtransient"],q)
+        quiet=microtransient_metrics(np.zeros_like(a),np.zeros_like(a),48000)
+        self.assertTrue(all(type(e["reference_sub_half_ms_events"]) is int and
+                            e["reference_sub_half_ms_events"] == 0 for e in quiet))
+        json.dumps(quiet)
         inv=microtransient_metrics(a,-a,48000)
         self.assertTrue(all(e["polarity_agreement"]==0 for e in inv))
 
