@@ -364,11 +364,23 @@ class HQAudioLoss(nn.Module):
             width+=(w*(a-b).abs()).mean()/6
         # Emphasize sparse target events without requiring artificially high
         # peaks or penalizing unrelated quiet bands with unbounded ratios.
-        local=(F.avg_pool1d(x.square(),33,1,16,count_include_pad=False)+scale.square()*.01).sqrt()
-        weight=(x.abs()/(local+scale*.1)).detach().clamp(1.,8.)
-        shape=(weight*(x-y).abs()/scale).mean()
+        k=max(2,round(.02*self.sr))
+        local=F.avg_pool1d(x.square(),k,k,ceil_mode=True,count_include_pad=False)
+        local=(local.repeat_interleave(k,dim=-1)[...,:x.shape[-1]]+scale.square()*.01).sqrt()
+        crest=(x.abs()/(local+scale*.1)).detach()
+        weight=crest.clamp(1.,8.)
+        event=(crest-4.).clamp(0.,8.)
+        err=(x-y).abs()/scale
+        shape=(weight*err).mean()
+        # Event-normalized component avoids diluting a handful of very
+        # short pulses in hundreds of thousands of ordinary samples.
+        event_shape=(event*err).sum(-1)/(event.sum(-1)+1.)
+        shape=shape+.5*event_shape.mean()
         dx=x.diff(dim=-1);dy=y.diff(dim=-1)
-        slope=(torch.maximum(weight[...,1:],weight[...,:-1])*(dx-dy).abs()/scale).mean()
+        derr=(dx-dy).abs()/scale
+        slope=(torch.maximum(weight[...,1:],weight[...,:-1])*derr).mean()
+        edge=torch.maximum(event[...,1:],event[...,:-1])
+        slope=slope+.25*((edge*derr).sum(-1)/(edge.sum(-1)+1.)).mean()
         return signed,width,shape,slope
     def rave_reference(self,x,y):
         # Upstream v2 relative squared and log magnitude, fullband and PQMF.
