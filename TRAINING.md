@@ -416,3 +416,64 @@ This CPU-only helper scans all original recording identities in the native cache
 ```sh
 python noise_floor.py pcm48 noise-review-extra.wav --seconds 8 --gap 5 --per-file 2
 ```
+
+
+## Non-diffusion dual-rate autoregressive transformer (experimental)
+
+`multirate_transformer.py` operates directly on the fidelity-v3 codec's
+phase-major packed latent. At 48 kHz / hop 1024 / stride 64, the global
+causal transformer sees 46.875 positions/s (one 128+16×16-coordinate
+block per position). It predicts the next slow vector; a separate local
+causal transformer predicts sixteen 16-coordinate fast vectors, conditioned
+on the current slow vector and global past. Both prediction heads use
+continuous joint-index diagonal Gaussian mixtures with likelihood training,
+not discrete quantization, flow matching, diffusion, or deterministic MSE.
+Generation uses global and local KV caches. Local fast sampling is still
+sequential; grouping reduces global attention length, not the number of
+fast sampling steps.
+
+**First test: frozen capacity checkpoint.** After the three-hour run
+finishes, without changing its weights:
+
+```bash
+python multirate_transformer.py train pcm48-test runs/micro-ar-probe --codec runs/capacity48-micro/capacity-state.pt --minutes 10
+```
+
+This deliberately excludes all four capacity-fit sources from predictor
+training and validation, then splits remaining recordings by source. If
+there are fewer than two independent recordings left, use a larger PCM
+cache and `--allow-new-pcm` (source identifiers must remain consistent).
+The training budget starts after encoding; the listening previews follow
+training. The 128-block default context is only about 2.73 s, intended to
+test local predictability cheaply, not long-horizon action planning.
+
+Read `report.json`: held-out normalized fast latent MSE and conditional
+negative log likelihood (nats per coordinate) are reported for full
+conditioning, history without current slow, current slow without any
+history, and neither. These are learned likelihood comparisons on the
+same held-out windows, not exact differential entropy estimates. A
+persistence MSE baseline is also reported. The model trains with
+conditioning ablations, so missing inputs are not wholly novel at test
+time. `codec-reference.wav`, `slow-only-zero-fast.wav` and
+`real-slow-generated-fast.wav` compare the decoder's true latent
+reconstruction, zero fast branch, and sampled fast branch given real slow
+latents. These are diagnostic audio, not a claim of production generalization.
+
+To sample both streams freely:
+
+```bash
+python multirate_transformer.py generate runs/micro-ar-probe/transformer.pt micro-ar.wav --codec runs/capacity48-micro/capacity-state.pt --seconds 6
+```
+
+For a production codec and matching prepared full-corpus latent cache,
+use `--latent-cache` with the first positional argument being that cache.
+The existing contiguous window loader retains recording-level holdouts;
+normalization is fit only on training recordings. Scale context, width,
+layers and batch explicitly after profiling GPU memory. For example, a
+context of 2816 blocks covers about 60 s. This is a separate experimental
+prior: legacy flow/DiT and codec training paths are unchanged. Resume with
+identical model/data arguments and `--resume`; `--steps` is a total
+step cap, `--minutes` a per-invocation training budget.
+
+Run CPU architecture regressions with
+`python -m unittest discover -s tests -p test_multirate_transformer.py`.
