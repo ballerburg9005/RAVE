@@ -23,10 +23,10 @@ MAX_PAIRS = 3
 SCALARS = {
     "step","recon","kl","val","loss","elapsed_seconds","steps_per_second",
     "peak_vram_gib","spatial_val","discriminator","adversarial","feature_matching","lr",
-    "coarse_val","detail_val","shuffled_guide_val","guide_gain",
+    "coarse_val","detail_val","shuffled_guide_val","guide_gain","future_val",
 }
 PREFIXES = ("train/","validation/","performance/","spatial/","diverse_validation/",
-            "flow_validation/","history_validation/","generated_latents/","reference_latents/","refinement/","rotating_validation/","audit/","fixed_panel_validation/")
+            "flow_validation/","history_validation/","generated_events/","reference_events/","generated_latents/","reference_latents/","refinement/","rotating_validation/","audit/","fixed_panel_validation/")
 
 def git(*args, data=None):
     return subprocess.check_output(["git",*args],input=data).decode().strip()
