@@ -154,10 +154,56 @@ class HQDecoder(nn.Module):
             clean=clean+excitation*noise_scale
         return torch.tanh(clean)
 
-class HQCodec(nn.Module):
-    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy",signal_path="legacy",fidelity=False,latent_rate_multiplier=1):
+class TransientEncoder(nn.Module):
+    """Sample-domain polyphase encoder; every fast token sees signed samples.
+
+    The slow branch is unchanged. Fast posterior coordinates are packed in
+    chronological order into each slow frame for the existing cache API.
+    No input waveform is passed around the latent bottleneck.
+    """
+    def __init__(self,base,hop,stride,dim,width=128):
         super().__init__()
-        if loss_profile not in ("legacy","physical","fidelity","fidelity-v2","rave"):raise ValueError("Unknown loss profile")
+        self.base=base;self.hop=hop;self.stride=stride;self.dim=dim
+        self.fast=nn.Sequential(nn.Conv1d(2*stride,width,3,padding=1),
+            DilatedResidual(width,1),DilatedResidual(width,2),
+            nn.LeakyReLU(.2),nn.Conv1d(width,2*dim,1))
+        with torch.no_grad():
+            self.fast[-1].weight.mul_(.1)
+            self.fast[-1].bias.zero_()
+            self.fast[-1].bias[dim:].fill_(-5.)
+    def pack(self,x):
+        b,d,n=x.shape
+        return x.reshape(b,d,n//(self.hop//self.stride),self.hop//self.stride).permute(0,3,1,2).reshape(b,-1,n//(self.hop//self.stride))
+    def forward(self,sub,raw):
+        slow_mu,slow_lv=self.base(sub).float().chunk(2,1)
+        b,_,n=raw.shape
+        # Polyphase layout keeps exact within-token sample order and polarity.
+        x=raw.reshape(b,2,n//self.stride,self.stride).permute(0,1,3,2).reshape(b,2*self.stride,n//self.stride)
+        mu,lv=self.fast(x*8.).float().chunk(2,1)
+        return torch.cat((slow_mu,self.pack(mu),slow_lv,self.pack(lv)),1)
+
+
+class TransientRenderer(nn.Module):
+    """Learned overlapping sample-domain residual conditioned on both rates."""
+    def __init__(self,slow_dim,fast_dim,hop,stride,width=128):
+        super().__init__()
+        self.fast_dim=fast_dim;self.factor=hop//stride
+        self.input=nn.Conv1d(slow_dim+fast_dim,width,3,padding=1)
+        self.net=nn.Sequential(DilatedResidual(width,1),DilatedResidual(width,2),DilatedResidual(width,4),nn.LeakyReLU(.2))
+        self.wave=nn.ConvTranspose1d(width,2,2*stride,stride=stride,padding=stride//2)
+        with torch.no_grad():
+            self.wave.weight.mul_(.02);self.wave.bias.zero_()
+    def forward(self,slow,packed):
+        b,_,n=slow.shape
+        fast=packed.reshape(b,self.factor,self.fast_dim,n).permute(0,2,3,1).reshape(b,self.fast_dim,n*self.factor)
+        h=self.input(torch.cat((slow.repeat_interleave(self.factor,dim=-1),fast),1))
+        return self.wave(self.net(h)).float()
+
+
+class HQCodec(nn.Module):
+    def __init__(self,sr=12000,width=48,dim=64,depth=3,architecture="hq",upsample="resize",noise_coherence="real",loss_profile="legacy",signal_path="legacy",fidelity=False,latent_rate_multiplier=1,transient_dim=0,transient_stride=64):
+        super().__init__()
+        if loss_profile not in ("legacy","physical","fidelity","fidelity-v2","fidelity-v3","rave"):raise ValueError("Unknown loss profile")
         if signal_path not in ("legacy","scaled","full"):raise ValueError("Unknown signal path")
         self.signal_path=signal_path
         self.fidelity=fidelity
@@ -169,12 +215,20 @@ class HQCodec(nn.Module):
         if latent_rate_multiplier not in (1,2,4):raise ValueError("Invalid latent rate multiplier")
         self.ratios=(RATIOS if latent_rate_multiplier==1 else HIGH_RATE_RATIOS[latent_rate_multiplier])[sr]
         self.hop=16*math.prod(self.ratios)
+        self.base_dim=dim
+        self.transient_dim=transient_dim
+        self.transient_stride=transient_stride
+        if transient_dim:
+            if sr!=48000 or not fidelity or transient_dim<1 or transient_stride not in (32,64,128) or self.hop%transient_stride:
+                raise ValueError("Transient path requires native 48 kHz fidelity geometry")
+            self.dim=dim+transient_dim*(self.hop//transient_stride)
         self.config=dict(sr=sr,width=width,dim=dim,depth=depth,architecture=architecture,upsample=upsample)
         if noise_coherence!="real":self.config["noise_coherence"]=noise_coherence
         if loss_profile!="legacy":self.config["loss_profile"]=loss_profile
         if signal_path!="legacy":self.config["signal_path"]=signal_path
         if fidelity:self.config["fidelity"]=True
         if latent_rate_multiplier!=1:self.config["latent_rate_multiplier"]=latent_rate_multiplier
+        if transient_dim:self.config.update(transient_dim=transient_dim,transient_stride=transient_stride)
         self.pqmf=PQMF()
         ds=[1,3,9][:depth]
         dilation=[ds,ds,ds,ds[:2]]
@@ -194,6 +248,9 @@ class HQCodec(nn.Module):
             with torch.no_grad():
                 head.parametrizations.weight.original0.mul_(.25)
                 head.bias[dim:].fill_(-4.5 if fidelity else -8.)
+        if transient_dim:
+            self.encoder=TransientEncoder(self.encoder,self.hop,transient_stride,transient_dim)
+            self.decoder.transient=TransientRenderer(dim,transient_dim,self.hop,transient_stride)
         # Conservative per-side receptive field estimate, including PQMF
         # filter support and noise conditioning. Used for valid-signal crop.
         radius+=stride
@@ -203,13 +260,17 @@ class HQCodec(nn.Module):
         if x.ndim!=3 or x.shape[1]!=2 or x.shape[-1]%self.hop:raise ValueError("Expected aligned stereo input")
         sub=self.pqmf(x)
         if self.signal_path in ("scaled","full"):sub=sub*32.
-        mean,logvar=self.encoder(sub).float().chunk(2,1)
+        encoded=self.encoder(sub,x) if self.transient_dim else self.encoder(sub)
+        mean,logvar=encoded.float().chunk(2,1)
         if self.fidelity:
             return mean,2*(F.softplus(logvar)+1e-4).log()
         return mean,logvar.clamp(-10,4)
     def encode(self,x):return self.distribution(x)[0]
     def decode(self,z,offset=0,noise=True):
-        return self.pqmf.inverse(self.decoder(z,offset*self.hop//16,noise,self.stochastic_scale))
+        slow=z[:,:self.base_dim] if self.transient_dim else z
+        y=self.pqmf.inverse(self.decoder(slow,offset*self.hop//16,noise,self.stochastic_scale))
+        if self.transient_dim:y=y+self.decoder.transient(slow,z[:,self.base_dim:])
+        return y
     def forward(self,x,structure_only=False):
         mean,logvar=self.distribution(x)
         z=mean+torch.randn_like(mean)*torch.exp(.5*logvar)*self.stochastic_scale if self.training and not structure_only else mean
@@ -227,8 +288,9 @@ class HQAudioLoss(nn.Module):
         super().__init__()
         self.sr=ae.sr;self.margin=ae.valid_margin;self.pqmf=PQMF()
         self.profile=ae.loss_profile
-        self.fine=self.profile in ("fidelity","fidelity-v2")
-        self.robust=self.profile=="fidelity-v2"
+        self.fine=self.profile in ("fidelity","fidelity-v2","fidelity-v3")
+        self.robust=self.profile in ("fidelity-v2","fidelity-v3")
+        self.micro=self.profile=="fidelity-v3"
         self.scales=[n*ae.sr//12000 for n in ((64,128,256,512,1024,2048) if self.fine else (128,256,512,1024))]
         self.sub_scales=[n*ae.sr//12000 for n in (8,16,32,64,128)] if self.fine else ([n*ae.sr//12000 for n in (32,64)] if self.profile=="physical" else [32,64])
         if self.profile=="rave":self.scales=self.sub_scales=[128,256,512,1024,2048]
@@ -275,6 +337,39 @@ class HQAudioLoss(nn.Module):
             total+=((peak_a-peak_b).abs().mean((1,2),keepdim=True)/scale).mean()/10
             total+=((rms_a-rms_b).abs().mean((1,2),keepdim=True)/scale).mean()/10
         return total
+    def microtransient_distance(self,x,y):
+        # Common recording scale; no gain normalization of actual signals.
+        # Local signed extrema, width proxy and phase-sensitive slopes.
+        rms=x.square().mean((1,2),keepdim=True).detach().clamp_min(1e-8).sqrt()
+        scale=rms.clamp_min(1e-4)
+        signed=x.new_zeros(());width=x.new_zeros(())
+        for ms in (.125,.25,.5,1.,2.,5.):
+            k=max(2,round(self.sr*ms/1000))
+            if x.shape[-1]<k:continue
+            for sign in (1.,-1.):
+                p=F.max_pool1d((sign*x).clamp_min(0),k,k)
+                q=F.max_pool1d((sign*y).clamp_min(0),k,k)
+                # Relative errors bounded for quiet windows; strong events
+                # still contribute, without overwhelming all other audio.
+                signed+=((p-q).abs()/(p.detach()+scale)).mean()/12
+            p=F.max_pool1d(x.abs(),k,k)
+            q=F.max_pool1d(y.abs(),k,k)
+            ex=F.avg_pool1d(x.square(),k,k)
+            ey=F.avg_pool1d(y.square(),k,k)
+            # Energy divided by peak squared measures concentration/width.
+            # Weight real active events; suppress false peaks via signed term.
+            a=ex/(p.square()+scale.square()*.01)
+            b=ey/(q.square()+scale.square()*.01)
+            w=(p/(p+scale)).detach()
+            width+=(w*(a-b).abs()).mean()/6
+        # Emphasize sparse target events without requiring artificially high
+        # peaks or penalizing unrelated quiet bands with unbounded ratios.
+        local=(F.avg_pool1d(x.square(),33,1,16,count_include_pad=False)+scale.square()*.01).sqrt()
+        weight=(x.abs()/(local+scale*.1)).detach().clamp(1.,8.)
+        shape=(weight*(x-y).abs()/scale).mean()
+        dx=x.diff(dim=-1);dy=y.diff(dim=-1)
+        slope=(torch.maximum(weight[...,1:],weight[...,:-1])*(dx-dy).abs()/scale).mean()
+        return signed,width,shape,slope
     def rave_reference(self,x,y):
         # Upstream v2 relative squared and log magnitude, fullband and PQMF.
         total=x.new_zeros(())
@@ -371,6 +466,10 @@ class HQAudioLoss(nn.Module):
                 amplitude=self.amplitude_distance(x,y)
                 total=total+amplitude
                 self.last["absolute_event_amplitude"]=amplitude.detach()
+            if self.micro:
+                signed,width,shape,slope=self.microtransient_distance(x,y)
+                total=total+.75*signed+.5*width+.5*shape+.25*slope
+                self.last.update(signed_micropeak=signed.detach(),micro_width=width.detach(),micro_shape=shape.detach(),micro_slope=slope.detach())
             return total
 
 def augment_stereo(x,y):
