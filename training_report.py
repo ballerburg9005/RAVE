@@ -234,7 +234,7 @@ def snapshot(root):
     evaluations={}
     for folder in sorted(runs.glob("*/report.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:8]:
         q=read_json(folder)
-        if "clips" in q or q.get("kind")=="capacity-overfit-v1": evaluations[folder.parent.name]=numeric_tree(q)
+        if "clips" in q or q.get("kind")=="capacity-overfit-v1" or ("reports" in q and ("diagnostic" in q or "diagnostic_codec" in q)): evaluations[folder.parent.name]=numeric_tree(q)
     return {"schema":4,"validation_cohorts":cohorts,"codec_audits":audits,"corpus":corpus_summary(root),"evaluations":evaluations,"created_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "code_commit":git("rev-parse","HEAD"),"runs":result}
 
@@ -258,7 +258,8 @@ def encode_report(report, limit=8*1024*1024):
             if "history" in run:run["history"]=thin(run["history"],points)
             run["tensorboard"]={k:thin(v,points) for k,v in run["tensorboard"].items()}
         for ev in compact["evaluations"].values():
-            if isinstance(ev.get("snapshots"),list):ev["snapshots"]=thin(ev["snapshots"],snapshots)
+            for key in ("snapshots","reports"):
+                if isinstance(ev.get(key),list):ev[key]=thin(ev[key],snapshots)
         compact["report_compaction"]={"max_history_points":points,"max_capacity_snapshots":snapshots}
         raw=encode(compact)
         if len(raw)<=limit:
@@ -286,7 +287,15 @@ def publish(remote="origin",metrics_only=False):
             print(f"Public audio: {len(details)} pairs; {sum(map(len,files.values()))//1024} KiB",flush=True)
     raw=encode_report(report)
     print(f"Uploading numeric report ({len(raw)//1024} KiB)",flush=True)
-    push_tree(remote,BRANCH,{"report.json":raw})
+    files={"report.json":raw}
+    # Small standalone current evaluations avoid the GitHub large-file read limit.
+    for name,ev in report["evaluations"].items():
+        summary=dict(ev)
+        for key in ("snapshots","reports"):
+            if isinstance(summary.get(key),list) and len(summary[key])>2:
+                summary[key]=[summary[key][0],summary[key][-1]]
+        files[f"evaluations/{name}.json"]=(json.dumps(summary,separators=(",",":"),allow_nan=False)+"\n").encode()
+    push_tree(remote,BRANCH,files)
     print(f"Training report published: {len(report['runs'])} runs ({len(raw)//1024} KiB)",flush=True)
 
 def install(public_audio=False):
