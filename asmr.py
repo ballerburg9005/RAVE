@@ -590,9 +590,8 @@ def preview_panel(a,ae,va,out,step,monitor,n):
         write_audio(old,reference)
         # One common gain for both playback tracks prevents clipping while
         # retaining relative loudness. Float WAVs on disk stay unmodified.
-        gain=1/max(1.,float(np.abs(reference).max()),float(np.abs(reconstruction).max()))
-        monitor.audio("audio/reference",reference*gain,SR,step)
-        monitor.audio("audio/reconstruction",reconstruction*gain,SR,step)
+        gain=monitor.audio_pair("audio/reference",reference,"audio/reconstruction",reconstruction,SR,step)
+        if gain is None:gain=1/max(1.,float(np.abs(reference).max()),float(np.abs(reconstruction).max()))
         monitor.scalars(step,**{"validation/playback_gain":gain})
         payload=dict(step=step,sample_rate=SR,hop=HOP,clips=panel,
                      combined_reference=paired_ref.name,combined_reconstruction=paired_rec.name,
