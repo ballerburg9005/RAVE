@@ -270,3 +270,24 @@ python hierarchical_prior.py generate runs/hier12.pt hier12-seed20.wav --codec r
 ```
 
 Use the same arguments plus --resume after stopping. New checkpoint format is independent from asmr.py train/generate. Training is open-ended unless a step or minute cap is supplied; the existing GPU must be benchmarked. This experiment is not a reason to shrink the fidelity-first native-rate codec. Compare generated files using mpv, same fixed checkpoint and seeds, and matched global playback gain (float files may exceed full scale). Listen to long sessions as well as short previews. Subjective notes suggest prolonged spatial continuity, occasional initiation sequences, optional priming, and possible use as additive background textures for human artists; these are observations/hypotheses, not controlled efficacy measurements.
+
+
+## Full-width native-rate preflight (before multi-day training)
+
+The full fidelity preset is much larger than the small models exercised in routine CI. A successful short synthetic run cannot certify real-data training on the RTX 3090. Run the following on the actual 48 kHz stereo PCM cache before investing days:
+
+```sh
+python preflight48.py pcm48 runs/preflight48 --batch 2
+```
+
+This scans every PCM chunk for shape/dtype/finiteness, runs the actual full-width training CLI, checks a deterministic update plus preview, resumes for a second update, then tests a disposable fork with fully enabled stochastic excitation and KL. It checks the exact geometry, weights, checkpoint stage and native stereo preview. It only writes new files under the specified output directory. Add `--phase2 --phase2-batch 1` to test the actual full 13-critic adversarial update and frozen encoder; this can be done separately before committing to phase 2. A passed preflight proves only those execution paths, not convergence or ASMR fidelity. Benchmark actual batch size with doctor and keep model width/dim/depth intact; reduce batch only if necessary. Then listen to the matched original/reconstruction pairs from capacity-test before starting the long run. Existing codec and prior files are untouched.
+
+```sh
+python asmr.py train-codec pcm48 runs/fidelity48.pt --architecture hq --fidelity --structure-only --batch 2 --every 5000 --validation-minutes 30
+```
+
+The new validation interval avoids mandatory full previews every five minutes; the absolute step interval, first and final update still trigger validation. The latest completed codec update is saved atomically before expensive validation/preview work. For exact resume keep geometry, batch, stage and loss settings identical. Inspect free space before and during a week-long run: 48 kHz stereo float PCM costs approximately 1.29 GiB per audio hour, and previews, TensorBoard audio, and retained checkpoints accumulate. Do not switch to the stochastic or adversarial stage blindly based on elapsed time. Assess held-out reconstructions, preserve original-rate source information and use separate checkpoints at stage changes.
+
+## Trigger-conditioned texture layer (research direction)
+
+Background layers for real artists are a distinct use case from generating a believable performer. Learned clustering or a predictive event encoder could condition the prior on breath, cloth, brushing, tapping and other acoustic families without manually labeled training data. Correlated/colored latent initialization is a separate experiment: use the same noise process at training and generation, rather than feeding an out-of-distribution noise prior into an existing Gaussian-trained flow. The waveform decoder already has learned, spatially correlated filtered excitation; it is not a substitute for an action-level conditional prior. Use matched-duration, matched-seed and matched-gain comparisons to disentangle stochasticity, numerical solver resolution and audio fidelity. Preserve the current baseline.
