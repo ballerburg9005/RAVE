@@ -47,9 +47,11 @@ def main():
     import torch
     import asmr
     if not torch.cuda.is_available():raise RuntimeError("CUDA required; refusing accidental CPU run")
+    if not Path(a.cache).exists():
+        run("asmr.py","ingest",Path.home()/"ASMR",a.cache,"--rate","48000")
     m,_=asmr.manifest(a.cache,"pcm-v1")
     if m["sample_rate"]!=48000:raise ValueError("Expected native 48 kHz PCM cache")
-    eligible=[r for r in m["entries"] if r["frames"]>=6*48000+1024]
+    eligible=[r for r in m["entries"] if r["frames"]>=math.ceil(6*48000/1024)*1024]
     if len({r["source"] for r in eligible})<8:raise ValueError("Full corpus requires at least eight independent recordings; use full pcm48, not pcm48-test")
     for row in m["entries"]:
         if not (Path(a.cache)/row["file"]).is_file():raise ValueError("Missing PCM chunk")
@@ -107,6 +109,11 @@ def main():
             else:state["regressions"]=0
             asmr.atomic_json(state_path,state)
             print("Overnight validation:",v,"selected step",state["best_step"],flush=True)
+            recent=state["clips"][-3:]
+            stalled=(len(recent)==3 and all(q["grid"]>8 and q["snr"]<0 and q["fine"]<.35 for q in recent) and recent[-1]["step"]-recent[0]["step"]>=10000 and recent[-1]["score"]>=.95*recent[0]["score"])
+            if stalled:
+                print("Stopping: persistent severe grid artifacts and weak waveform accuracy without meaningful progress. Selected checkpoint retained.",flush=True)
+                break
             if state["regressions"]>=2:
                 print("Stopping after two major held-out regressions; selected checkpoint retained.",flush=True)
                 break
