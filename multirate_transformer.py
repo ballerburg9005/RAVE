@@ -50,8 +50,8 @@ class Block(nn.Module):
     def forward(self,x,cache=None,position=0,limit=None):
         b,n,w=x.shape
         q,k,v=self.qkv(self.norm(x)).reshape(b,n,3,self.heads,self.d).permute(2,0,3,1,4)
-        q=self.rope(self.qnorm(q),position)
-        k=self.rope(self.knorm(k),position)
+        q=self.rope(self.qnorm(q).to(v.dtype),position)
+        k=self.rope(self.knorm(k).to(v.dtype),position)
         if cache is not None:
             if n!=1:raise ValueError("Cached attention requires one new token")
             k=torch.cat((cache[0],k),dim=-2)
@@ -90,6 +90,7 @@ class Mixture(nn.Module):
     @staticmethod
     def sample(params,temperature=1.,generator=None):
         logits,mu,ls=params
+        if temperature<0:raise ValueError("Temperature must be nonnegative")
         if temperature==0:return Mixture.mean(params)
         idx=torch.multinomial((logits/temperature).softmax(-1).reshape(-1,logits.shape[-1]),1,generator=generator)
         idx=idx.reshape(*logits.shape[:-1],1,1).expand(*mu.shape[:-2],1,mu.shape[-1])
@@ -252,7 +253,6 @@ def score(model,z):
         result[name]=dict(fast_nll_nats_per_coordinate=float(Mixture.nll(fp,fast).mean()),
                           fast_mean_mse=float((Mixture.mean(fp)-fast).square().mean()))
     result["slow_nll_nats_per_coordinate"]=float(Mixture.nll(sp,slow).mean())
-    prev=torch.cat((torch.zeros_like(fast[:,:1,:1]),fast.flatten(1,2)[:,:-1].reshape(fast.shape[0],-1,1,fast.shape[-1])),dim=1) if False else None
     flat=fast.flatten(1,2)
     result["previous_fast_mse"]=float((flat[:,1:]-flat[:,:-1]).square().mean())
     return result
@@ -266,15 +266,13 @@ def train(a):
     out=Path(a.output)
     if out.exists() and any(out.iterdir()):raise ValueError("Choose a new output directory")
     tr,va,meta=collect(a,ae,ck,diagnostic)
+    codec_geometry=dict(slow_dim=ae.base_dim,fast_dim=ae.transient_dim,factor=ae.hop//ae.transient_stride)
     del ae,ck
     mean=tr.mean((0,1));std=tr.std((0,1),unbiased=False).clamp_min(1e-4)
     tr=(tr-mean)/std;va=(va-mean)/std
-    ae_config=load_frozen(a.codec,"cpu")[0]
-    config=dict(slow_dim=ae_config.base_dim,fast_dim=ae_config.transient_dim,
-                factor=ae_config.hop//ae_config.transient_stride,width=a.width,
+    config=dict(**codec_geometry,width=a.width,
                 layers=a.layers,local_width=a.local_width,local_layers=a.local_layers,
                 components=a.components,context=a.context)
-    del ae_config
     model=MultiRateTransformer(**config).to(a.device)
     opt=torch.optim.AdamW(model.parameters(),lr=a.lr)
     rng=random.Random(a.seed+20)
@@ -342,6 +340,11 @@ def main():
     for q in sub.choices.values():
         q.add_argument("--seed",type=int,default=42);q.add_argument("--device",default="cuda" if torch.cuda.is_available() else "cpu")
     a=p.parse_args()
+    if a.command=="train":
+        if min(a.clips,a.val_clips,a.context,a.batch,a.steps,a.every,a.layers,a.local_layers,a.components,a.width,a.local_width)<=0 or a.clip_seconds<=0 or a.lr<=0 or (a.minutes is not None and a.minutes<=0):
+            p.error("Training sizes and budgets must be positive")
+    elif a.seconds<=0 or a.temperature<0:
+        p.error("Duration must be positive and temperature nonnegative")
     a.func(a)
 
 
