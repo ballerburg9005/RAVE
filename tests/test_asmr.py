@@ -145,6 +145,14 @@ class Tests(unittest.TestCase):
 
     def test_fidelity_codec_geometry_and_loss(self):
         from hq_codec import HQCodec,HQAudioLoss,DilatedResidual
+        from asmr import codec_config
+        from types import SimpleNamespace
+        cfg=codec_config(SimpleNamespace(architecture="hq",width=None,dim=None,depth=None,upsample=None,
+            noise_coherence="complex",loss_profile=None,signal_path=None,fidelity=True,latent_rate_multiplier=None),48000)
+        self.assertEqual((cfg["width"],cfg["dim"],cfg["upsample"],cfg["signal_path"],cfg["latent_rate_multiplier"]),(96,128,"transpose","full",2))
+        from refinement import HQCritic
+        d=HQCritic(4,12000,True)
+        self.assertEqual(len(d(torch.randn(1,2,4096)*.02)),13)
         for sr in (12000,24000,48000):
             for mult in (2,4):
                 m=HQCodec(sr=sr,width=4,dim=8,depth=1,upsample="transpose",signal_path="full",

@@ -66,11 +66,15 @@ def build_loss(ae):
 
 def codec_config(a,sr):
     if a.architecture=="hq":
-        config=dict(sr=sr,width=a.width or 48,dim=a.dim or 64,depth=a.depth or 3,architecture="hq",upsample=a.upsample)
+        fidelity=getattr(a,"fidelity",False)
+        config=dict(sr=sr,width=a.width or (96 if fidelity else 48),dim=a.dim or (128 if fidelity else 64),depth=a.depth or 3,architecture="hq",upsample=a.upsample or ("transpose" if fidelity else "resize"))
+        if fidelity:config["fidelity"]=True
+        multiplier=getattr(a,"latent_rate_multiplier",None) or (2 if fidelity else 1)
+        if multiplier!=1:config["latent_rate_multiplier"]=multiplier
         if a.noise_coherence!="real":config["noise_coherence"]=a.noise_coherence
-        profile=getattr(a,"loss_profile",None) or "physical"
+        profile=getattr(a,"loss_profile",None) or ("fidelity" if fidelity else "physical")
         if profile!="legacy":config["loss_profile"]=profile
-        path=getattr(a,"signal_path",None) or "scaled"
+        path=getattr(a,"signal_path",None) or ("full" if fidelity else "scaled")
         if path!="legacy":config["signal_path"]=path
         return config
     return dict(sr=sr,width=a.width or 16,dim=a.dim or 32,depth=a.depth or 2)
@@ -382,12 +386,14 @@ def doctor(a):
     if a.phase2:
         del opt
         ae.eval().requires_grad_(False);ae.decoder.requires_grad_(True)
-        critic=(HQCritic(16,SR) if isinstance(ae,HQCodec) else MultiScaleCritic(16)).to(a.device)
+        fidelity=getattr(ae,"fidelity",False)
+        cw=a.critic_width or (96 if fidelity else 16)
+        critic=(HQCritic(cw,SR,fidelity) if isinstance(ae,HQCodec) else MultiScaleCritic(cw)).to(a.device)
         g=torch.optim.AdamW(ae.decoder.parameters(),lr=1e-4);d=torch.optim.AdamW(critic.parameters(),lr=1e-4)
         if a.device.startswith("cuda"):torch.cuda.reset_peak_memory_stats(a.device)
         def adversarial_step():
             data=real_windows.batch(a.batch).transpose(1,2).contiguous().to(a.device) if real_windows is not None else x
-            refine_update(ae,critic,data,g,d,lossfn,.1,5. if isinstance(ae,HQCodec) else 1.)
+            refine_update(ae,critic,data,g,d,lossfn,1. if fidelity else .1,20. if fidelity else (5. if isinstance(ae,HQCodec) else 1.))
         adversarial_step();sync();start=time.monotonic()
         for _ in range(a.steps):adversarial_step()
         sync();rate=a.steps/max(time.monotonic()-start,1e-6)
@@ -669,12 +675,13 @@ def train_codec(a):
     torch.set_float32_matmul_precision("high")
     m,fingerprint=manifest(a.cache,"pcm-v1")
     resume_ck=torch.load(a.checkpoint,map_location="cpu",weights_only=True) if a.resume else None
-    if resume_ck is not None:
-        if a.loss_profile is None:a.loss_profile=resume_ck["config"].get("loss_profile","legacy")
-        if a.signal_path is None:a.signal_path=resume_ck["config"].get("signal_path","legacy")
-    if a.init_from and a.signal_path is None:
-        source_config=torch.load(a.init_from,map_location="cpu",weights_only=True)["config"]
-        a.signal_path=source_config.get("signal_path","legacy")
+    if resume_ck is not None or a.init_from:
+        source_config=resume_ck["config"] if resume_ck is not None else torch.load(a.init_from,map_location="cpu",weights_only=True)["config"]
+        if source_config.get("architecture")=="hq":
+            for attr,default in (("width",48),("dim",64),("depth",3),("upsample","resize"),
+                                 ("loss_profile","legacy"),("signal_path","legacy"),("latent_rate_multiplier",1)):
+                if getattr(a,attr,None) is None:setattr(a,attr,source_config.get(attr,default))
+            if source_config.get("fidelity"):a.fidelity=True
     config=codec_config(a,m["sample_rate"])
     ae=build_codec(config).to(a.device)
     geometry(ae.sr,ae.hop,ae.dim)
@@ -706,7 +713,7 @@ def train_codec(a):
     lossfn=build_loss(ae)
     spatialfn=SpatialLoss(SR).to(a.device)
     if a.beta is None: a.beta=.005 if isinstance(ae,HQCodec) else 1e-4
-    warmup=10000 if isinstance(ae,HQCodec) else 1000
+    warmup=(20000 if ae.fidelity else 10000) if isinstance(ae,HQCodec) else 1000
     opt=torch.optim.AdamW(ae.parameters(),lr=a.lr if a.lr is not None else (1e-4 if isinstance(ae,HQCodec) else 3e-4))
     step=0
     old_schedule=None
@@ -747,7 +754,7 @@ def train_codec(a):
             torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
         del ck,resume_ck
     if not a.resume:
-        stochastic_warmup=a.stochastic_warmup_steps if a.stochastic_warmup_steps is not None else (10000 if bootstrap_parent else 0)
+        stochastic_warmup=a.stochastic_warmup_steps if a.stochastic_warmup_steps is not None else (10000 if bootstrap_parent or (hq and ae.fidelity and not a.structure_only and not a.init_from) else 0)
         beta_origin=0 if bootstrap_parent else init_step
     if stochastic_warmup and (not hq or a.structure_only):raise ValueError("Stochastic warmup requires non-bootstrap HQ training")
     if hq:ae.stochastic_scale=stochastic_ramp(step,stochastic_warmup)
@@ -960,9 +967,12 @@ def refine_codec(a):
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
     ae.requires_grad_(False)
     ae.decoder.requires_grad_(True)
-    critic=(HQCritic(a.critic_width,SR) if hq else MultiScaleCritic(a.critic_width)).to(a.device)
-    if a.fm_weight is None:a.fm_weight=5. if hq else 1.
-    if a.discriminator_every is None:a.discriminator_every=2 if hq else 1
+    fidelity=getattr(ae,"fidelity",False)
+    if a.critic_width is None:a.critic_width=96 if fidelity else 16
+    if a.adv_weight is None:a.adv_weight=1. if fidelity else .1
+    critic=(HQCritic(a.critic_width,SR,fidelity) if hq else MultiScaleCritic(a.critic_width)).to(a.device)
+    if a.fm_weight is None:a.fm_weight=20. if fidelity else (5. if hq else 1.)
+    if a.discriminator_every is None:a.discriminator_every=4 if fidelity else (2 if hq else 1)
     print(f"Critics: {sum(p.numel() for p in critic.parameters()):,} parameters; D every {a.discriminator_every} steps",flush=True)
     lossfn=build_loss(ae)
     opt_g=torch.optim.AdamW(ae.decoder.parameters(),lr=a.lr,betas=(.8,.99))
@@ -1013,6 +1023,8 @@ def refine_codec(a):
                     y=ae.decode(ae.encode(fixed))
                     val=lossfn(fixed,y).item()
                 checkpoint()
+                if a.keep_every and step%a.keep_every==0:
+                    retain_checkpoint(a.checkpoint,Path(a.checkpoint).with_name(Path(a.checkpoint).stem+f".step-{step}.pt"))
                 append_log(a.checkpoint,dict(step=step,val=val,**stats))
                 monitor.scalars(step,**{"validation/loss":val})
                 print(f"refinement step={step} val={val:.4f}",flush=True)
@@ -1627,10 +1639,12 @@ def main():
     q = command("doctor",doctor)
     q.add_argument("--rate",type=int,choices=[12000,24000,48000],default=12000)
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
-    q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
+    q.add_argument("--upsample",choices=["resize","transpose"],help="Fidelity default transpose; preview default resize")
+    q.add_argument("--fidelity",action="store_true",help="Fidelity-first HQ: width 96, dim 128, doubled latent rate, full residuals")
+    q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4],help="HQ latent rate multiplier; fidelity default 2")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
-    q.add_argument("--loss-profile",choices=["legacy","physical"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
-    q.add_argument("--signal-path",choices=["legacy","scaled"],help="Fresh HQ uses scaled residual signal path; old checkpoints retain theirs")
+    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","rave"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
+    q.add_argument("--signal-path",choices=["legacy","scaled","full"],help="Fresh HQ uses scaled residual signal path; old checkpoints retain theirs")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
@@ -1645,6 +1659,7 @@ def main():
     q.add_argument("--steps",type=integer,default=10)
     q.add_argument("--cache",help="Also benchmark actual PCM batches")
     q.add_argument("--phase2",action="store_true",help="Benchmark adversarial refinement as well")
+    q.add_argument("--critic-width",type=integer,help="Phase 2 critic width (fidelity 96, preview 16)")
     q.add_argument("--structure-only",action="store_true",help="Benchmark deterministic HQ bootstrap")
     q = command("reconstruct",reconstruct)
     q.add_argument("input"); q.add_argument("output"); q.add_argument("--codec",required=True)
@@ -1669,10 +1684,12 @@ def main():
     q.add_argument("cache"); q.add_argument("checkpoint")
     q.add_argument("--seconds",type=positive)
     q.add_argument("--architecture",choices=["legacy","hq"],default="legacy")
-    q.add_argument("--upsample",choices=["resize","transpose"],default="resize")
+    q.add_argument("--upsample",choices=["resize","transpose"],help="Fidelity default transpose; preview default resize")
+    q.add_argument("--fidelity",action="store_true",help="Fidelity-first HQ: width 96, dim 128, doubled latent rate, full residuals")
+    q.add_argument("--latent-rate-multiplier",type=int,choices=[1,2,4],help="HQ latent rate multiplier; fidelity default 2")
     q.add_argument("--noise-coherence",choices=["real","complex"],default="complex",help="HQ noise cross-spectrum; real preserves early HQ checkpoints")
-    q.add_argument("--signal-path",choices=["legacy","scaled"],help="Fresh HQ uses scaled signal path; resume retains saved architecture")
-    q.add_argument("--loss-profile",choices=["legacy","physical"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
+    q.add_argument("--signal-path",choices=["legacy","scaled","full"],help="Fresh HQ uses scaled signal path; resume retains saved architecture")
+    q.add_argument("--loss-profile",choices=["legacy","physical","fidelity","rave"],help="HQ objective: new runs use physical analysis durations; old checkpoints retain their profile")
     q.add_argument("--width",type=integer)
     q.add_argument("--dim",type=integer)
     q.add_argument("--depth",type=int,choices=[1,2,3])
@@ -1710,11 +1727,12 @@ def main():
     q = command("refine-codec",refine_codec)
     q.add_argument("cache"); q.add_argument("checkpoint"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive); q.add_argument("--batch",type=integer,default=8)
-    q.add_argument("--critic-width",type=integer,default=16); q.add_argument("--warmup",type=int,default=500)
-    q.add_argument("--lr",type=positive,default=1e-4); q.add_argument("--adv-weight",type=positive,default=.1); q.add_argument("--fm-weight",type=positive)
+    q.add_argument("--critic-width",type=integer); q.add_argument("--warmup",type=int,default=500)
+    q.add_argument("--lr",type=positive,default=1e-4); q.add_argument("--adv-weight",type=positive); q.add_argument("--fm-weight",type=positive)
     q.add_argument("--discriminator-every",type=integer,help="Default HQ 2, legacy 1")
     q.add_argument("--minutes",type=positive,help="Optional wall-time limit; default: none"); q.add_argument("--steps",type=integer,help="Optional absolute update limit; default: train until stopped")
     q.add_argument("--every",type=integer,default=500); q.add_argument("--seed",type=int,default=42)
+    q.add_argument("--keep-every",type=integer,help="Retain immutable refinement checkpoints at validation milestones")
     q.add_argument("--audio-clips",type=integer); q.add_argument("--rotating-clips",type=integer); q.add_argument("--audio-seconds",type=positive)
     q.add_argument("--no-audit-previews",dest="audit_previews",action="store_false")
     q.add_argument("--preview-from-step",type=integer,help="Pin the exact saved preview excerpts from this step; persists across resumes")
@@ -1780,6 +1798,7 @@ def main():
     q.add_argument("audio"); q.add_argument("time",type=float)
     q.add_argument("--score",type=int,choices=[-1,0,1,2,3],default=1)
     a = p.parse_args()
+    if getattr(a,"fidelity",False) and a.architecture!="hq":p.error("--fidelity requires --architecture hq")
     if a.command=="audit-codec" and a.oracle_steps<0: p.error("--oracle-steps must be nonnegative")
     if a.command=="refine-codec" and a.warmup<0: p.error("--warmup must be nonnegative")
     if a.command=="degrade" and "mp3" in a.codecs and any(b<32 or b>320 for b in a.bitrates): p.error("MP3 test bitrates must be 32–320 kbps")

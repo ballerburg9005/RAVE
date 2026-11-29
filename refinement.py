@@ -6,13 +6,14 @@ from torch import nn
 from torch.nn import functional as F
 
 class WaveCritic(nn.Module):
-    def __init__(self,width=16):
+    def __init__(self,width=16,fidelity=False):
         super().__init__()
         self.layers=nn.ModuleList()
         c=2
         for i in range(4):
             out=width*2**i
-            self.layers.append(nn.Conv1d(c,out,15 if i==0 else 9,stride=2 if i==0 else 4,padding=7 if i==0 else 4))
+            layer=nn.Conv1d(c,out,15 if fidelity or i==0 else 9,stride=4 if fidelity or i else 2,padding=7 if fidelity or i==0 else 4)
+            self.layers.append(nn.utils.parametrizations.weight_norm(layer) if fidelity else layer)
             c=out
         self.score=nn.Conv1d(c,1,3,padding=1)
     def forward(self,x):
@@ -23,9 +24,9 @@ class WaveCritic(nn.Module):
         return self.score(x),features
 
 class MultiScaleCritic(nn.Module):
-    def __init__(self,width=16,scales=3):
+    def __init__(self,width=16,scales=3,fidelity=False):
         super().__init__()
-        self.critics=nn.ModuleList([WaveCritic(width) for _ in range(scales)])
+        self.critics=nn.ModuleList([WaveCritic(width,fidelity) for _ in range(scales)])
     def forward(self,x):
         outputs=[]
         for i,critic in enumerate(self.critics):
@@ -36,9 +37,15 @@ class MultiScaleCritic(nn.Module):
 def discriminator_loss(real,fake):
     return sum(F.relu(1-r).mean()+F.relu(1+f).mean() for (r,_),(f,_) in zip(real,fake))/len(real)
 
-def generator_losses(real,fake,relative=False):
+def generator_losses(real,fake,relative=False,fidelity=False):
     adv=-sum(f.mean() for f,_ in fake)/len(fake)
-    fm=sum(sum((r.detach()-f).abs().mean()/(r.detach().abs().mean()+1e-3) if relative else (r.detach()-f).abs().mean() for r,f in zip(rs,fs))/len(rs)
+    def distance(r,f):
+        r=r.detach()
+        if fidelity:
+            axes=tuple(range(1,r.ndim))
+            return ((r-f).abs().mean(axes)/(r.abs().mean(axes)+1e-6)).mean()
+        return (r-f).abs().mean()/(r.abs().mean()+1e-3) if relative else (r-f).abs().mean()
+    fm=sum(sum(distance(r,f) for r,f in zip(rs,fs))/len(rs)
            for (_,rs),(_,fs) in zip(real,fake))/len(real)
     return adv,fm
 
@@ -67,7 +74,7 @@ def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_gen
     try:
         y=ae.decode(z)
         with torch.no_grad(): real=critic(target)
-        adv,fm=generator_losses(real,critic(crop(y)),relative=hq)
+        adv,fm=generator_losses(real,critic(crop(y)),relative=hq,fidelity=getattr(critic,"fidelity",False))
         recon=lossfn(x,y)
         loss=recon+adv_weight*adv+fm_weight*fm
         if not torch.isfinite(loss): raise RuntimeError("Nonfinite refinement loss")
@@ -82,12 +89,12 @@ def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_gen
 
 class PeriodCritic(nn.Module):
     """RAVE/HiFi-GAN period discriminator, jointly processing stereo."""
-    def __init__(self,width,period):
+    def __init__(self,width,period,fidelity=False):
         super().__init__()
         self.period=period
         layers=[];c=2
         for i in range(4):
-            d=min(width*2**i,256)
+            d=width*2**i if fidelity else min(width*2**i,256)
             layers.append(nn.utils.parametrizations.weight_norm(nn.Conv2d(c,d,(5,1),stride=(3,1),padding=(2,0))))
             c=d
         self.layers=nn.ModuleList(layers)
@@ -103,13 +110,13 @@ class PeriodCritic(nn.Module):
 
 class SpectrumCritic(nn.Module):
     """Complex STFT discriminator; this is a critic, NOT a vocoder."""
-    def __init__(self,width,fft):
+    def __init__(self,width,fft,fidelity=False):
         super().__init__()
         self.fft=fft
         self.register_buffer("window",torch.hann_window(fft))
         c=4;layers=[]
         for i in range(4):
-            d=min(width*2**i,128)
+            d=width*2**i if fidelity else min(width*2**i,128)
             layers.append(nn.utils.parametrizations.weight_norm(nn.Conv2d(c,d,(5,3),stride=(2,2 if i else 1),padding=(2,1))))
             c=d
         self.layers=nn.ModuleList(layers)
@@ -128,11 +135,12 @@ class SpectrumCritic(nn.Module):
 
 class HQCritic(nn.Module):
     """Three waveform scales, five periodic views, three complex STFT views."""
-    def __init__(self,width=16,sr=12000):
+    def __init__(self,width=16,sr=12000,fidelity=False):
         super().__init__()
-        self.wave=MultiScaleCritic(width,3)
-        self.periods=nn.ModuleList(PeriodCritic(width,p) for p in (2,3,5,7,11))
-        self.spectra=nn.ModuleList(SpectrumCritic(width,n*sr//12000) for n in (128,256,512))
+        self.fidelity=fidelity
+        self.wave=MultiScaleCritic(width,3,fidelity)
+        self.periods=nn.ModuleList(PeriodCritic(width,p,fidelity) for p in (2,3,5,7,11))
+        self.spectra=nn.ModuleList(SpectrumCritic(width,n*sr//12000,fidelity) for n in ((64,128,256,512,1024) if fidelity else (128,256,512)))
     def forward(self,x):
         return self.wave(x)+[c(x) for c in self.periods]+[c(x) for c in self.spectra]
 
