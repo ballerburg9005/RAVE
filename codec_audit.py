@@ -63,6 +63,53 @@ def fingerprint(x,y,sr,hop):
         grid[str(period)]=dict(source=aa,output=bb,excess_db=float(db(bb+1e-10)-db(aa+1e-10)))
     return dict(bands=out,stride_periods_samples=grid)
 
+def microtransient_metrics(x,y,sr):
+    """Measure signed, sparse waveform peaks; do not reward arbitrary clicks.
+
+    Candidates exceed both local 20 ms RMS and a common source RMS floor.
+    Match to generated extrema within 0.25 ms, reporting timing, sign, width
+    and missing/extra events independently for both ears. Descriptive only.
+    """
+    from scipy.ndimage import uniform_filter1d
+    x=np.asarray(x,np.float64);y=np.asarray(y,np.float64)
+    floor=max(float(np.sqrt(np.mean(x*x)))*2,1e-5)
+    distance=max(1,round(.001*sr));tol=max(1,round(.00025*sr))
+    def events(v):
+        rms=np.sqrt(np.maximum(uniform_filter1d(v*v,size=max(1,round(.02*sr)),mode="nearest"),1e-12))
+        p,_=signal.find_peaks(np.abs(v),height=np.maximum(5*rms,floor),distance=distance)
+        return p
+    def width(v,i):
+        threshold=.5*abs(v[i]);sign=1 if v[i]>=0 else -1
+        lo=hi=i
+        while lo>0 and sign*v[lo-1]>=threshold:lo-=1
+        while hi+1<len(v) and sign*v[hi+1]>=threshold:hi+=1
+        return (hi-lo+1)*1000/sr
+    def med(v):return float(np.median(v)) if v else None
+    result=[]
+    for ear in range(x.shape[1]):
+        a,b=x[:,ear],y[:,ear];pa,pb=events(a),events(b)
+        gains=[];widths=[];width_errors=[];times=[];signs=[];used=set()
+        for i in pa:
+            candidates=np.flatnonzero(np.abs(pb-i)<=tol)
+            candidates=[int(k) for k in candidates if int(k) not in used]
+            if not candidates:continue
+            k=min(candidates,key=lambda j:abs(int(pb[j])-int(i)))
+            used.add(k);j=int(pb[k])
+            gains.append(float(20*np.log10((abs(b[j])+1e-8)/(abs(a[i])+1e-8))))
+            w=width(a,i);widths.append(w);width_errors.append(abs(width(b,j)-w))
+            times.append(abs(j-i)*1000/sr);signs.append(bool(a[i]*b[j]>0))
+        original_widths=[width(a,i) for i in pa]
+        result.append(dict(reference_events=int(len(pa)),reconstruction_events=int(len(pb)),
+            matched_events=len(used),missing_events=int(len(pa)-len(used)),extra_events=int(len(pb)-len(used)),
+            reference_positive_fraction=float((a[pa]>0).mean()) if len(pa) else None,
+            reconstruction_positive_fraction=float((b[pb]>0).mean()) if len(pb) else None,
+            reference_sub_half_ms_events=sum(w<=.5 for w in original_widths),
+            median_reference_width_ms=med(original_widths),median_matched_width_error_ms=med(width_errors),
+            median_peak_gain_db=med(gains),median_absolute_peak_error_db=med([abs(v) for v in gains]),
+            median_timing_error_ms=med(times),polarity_agreement=float(np.mean(signs)) if signs else None))
+    return result
+
+
 def transient_fingerprint(x,y,sr):
     """Paired short-event evidence; no semantic action labels or phase match required."""
     x=np.asarray(x,np.float64);y=np.asarray(y,np.float64)
