@@ -86,6 +86,7 @@ class Monitor:
         gain=browser_gain(x,y)
         self._audio_pcm(tag1,x*gain,rate,step)
         self._audio_pcm(tag2,y*gain,rate,step)
+        return gain
 
     def _audio_pcm(self,tag,x,sr,step):
         from tensorboard.compat.proto.summary_pb2 import Summary
