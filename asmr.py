@@ -1473,6 +1473,7 @@ def probe_codec(a):
 def capacity_test(a):
     """Fit a small, fixed set of real training excerpts. Not a validation score."""
     from hq_codec import RATIOS
+    if a.steps is None and a.minutes is None:raise ValueError("Supply --steps or --minutes for a bounded capacity test")
     m,fingerprint=manifest(a.cache,"pcm-v1")
     torch.manual_seed(a.seed)
     torch.set_float32_matmul_precision("high")
@@ -1488,7 +1489,7 @@ def capacity_test(a):
     selected=choose_clips(a.cache,tr,n,a.clips,a.seed+991)
     if not selected:raise ValueError("No eligible clips")
     out=Path(a.output)
-    if out.exists() and any(out.iterdir()):raise ValueError("Use a new capacity-test directory")
+    if out.exists() and any(out.iterdir()) and not a.resume:raise ValueError("Use a new capacity-test directory or --resume")
     out.mkdir(parents=True,exist_ok=True)
     train=torch.from_numpy(np.stack([audio for audio,_ in selected]))
     lossfn=build_loss(ae)
@@ -1498,6 +1499,11 @@ def capacity_test(a):
     bf16=a.device.startswith("cuda") and torch.cuda.is_bf16_supported()
     if a.device.startswith("cuda"):torch.cuda.reset_peak_memory_stats(a.device)
     reports=[]
+    start=time.monotonic()
+    elapsed_before=0.
+    step=0
+    state_path=out/"capacity-state.pt"
+    settings=dict(config=ae.config,cache=fingerprint,seed=a.seed,seconds=a.seconds,score_seconds=a.score_seconds,clips=a.clips,batch=a.batch,lr=a.lr)
     @torch.no_grad()
     def snapshot(step):
         ae.eval()
@@ -1518,11 +1524,21 @@ def capacity_test(a):
             crop_seconds=n/SR,score_seconds=score_n/SR,latent_frames_per_second=SR/HOP,
             structure_only=True,snapshots=reports))
         print(f"Overfit step {step}: mean training objective {np.mean([r['objective'] for r in rows]):.5f}",flush=True)
-    snapshot(0)
+    if a.resume:
+        ck=torch.load(state_path,map_location="cpu",weights_only=True)
+        if ck["settings"]!=settings:raise ValueError("Capacity resume requires identical settings")
+        ae.load_state_dict(ck["model"]);opt.load_state_dict(ck["optimizer"]);rng.setstate(ck["rng"])
+        torch.set_rng_state(ck["torch_rng"])
+        if a.device.startswith("cuda"):torch.cuda.set_rng_state(ck["cuda_rng"],a.device)
+        step=ck["step"];elapsed_before=ck["elapsed_seconds"];reports=ck["reports"];del ck
+    else:snapshot(0)
     stop,previous=stop_handler()
-    step=0
+    progress=Progress(step,a.steps,start,a.minutes,10)
+    last_snapshot=time.monotonic()
+    def save():
+        save_checkpoint(state_path,dict(settings=settings,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=rng.getstate(),torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None,elapsed_seconds=elapsed_before+time.monotonic()-start,reports=reports))
     try:
-        while step<a.steps and not stop[0]:
+        while training_active(a,step,start,stop):
             ae.train()
             indices=[rng.randrange(len(selected)) for _ in range(a.batch)]
             x=train[indices].to(a.device)
@@ -1534,10 +1550,14 @@ def capacity_test(a):
             loss.backward()
             nn.utils.clip_grad_norm_(ae.parameters(),5,error_if_nonfinite=True)
             opt.step();step+=1
-            if step%a.every==0 or step==a.steps or stop[0]:snapshot(step)
+            progress.report(step,a.every,last_snapshot)
+            if step%a.every==0 or time.monotonic()-last_snapshot>=300 or not training_active(a,step,start,stop):
+                snapshot(step);save();last_snapshot=time.monotonic()
+        if not reports or reports[-1]["step"]!=step:snapshot(step)
+        save()
     finally:
         signal.signal(signal.SIGINT,previous)
-    print("Capacity test finished; compare same-rate original excerpts, not just loss. No generative checkpoint created.",flush=True)
+    print("Capacity test finished; compare same-rate original excerpts, not just loss. Diagnostic state saved for resume; not a generative checkpoint.",flush=True)
 
 
 def audit_codec(a):
@@ -1816,7 +1836,9 @@ def main():
     q = command("capacity-test",capacity_test)
     q.set_defaults(architecture="hq",fidelity=True)
     q.add_argument("cache"); q.add_argument("output")
-    q.add_argument("--steps",type=integer,required=True)
+    q.add_argument("--steps",type=integer)
+    q.add_argument("--minutes",type=positive,help="Wall-time budget for this invocation")
+    q.add_argument("--resume",action="store_true")
     q.add_argument("--seconds",type=positive,default=6)
     q.add_argument("--score-seconds",type=positive,default=1)
     q.add_argument("--clips",type=integer,default=4)
