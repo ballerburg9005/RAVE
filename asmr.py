@@ -1021,7 +1021,12 @@ def refine_codec(a):
     source=torch.load(a.codec,map_location="cpu",weights_only=True)
     if file_hash(a.codec)!=source_hash: raise ValueError("Source codec changed; use a stable checkpoint")
     m,fingerprint=manifest(a.cache,"pcm-v1")
-    if source.get("structure_only") or source.get("stochastic_scale",1.)<1.:raise ValueError("Finish stochastic/regularized codec training before adversarial refinement")
+    deterministic=bool(source.get("structure_only",False))
+    if deterministic and not a.deterministic:raise ValueError("Use --deterministic for deliberate noise-free refinement")
+    if a.deterministic and not deterministic:raise ValueError("--deterministic requires a structure-only source codec")
+    if not deterministic and source.get("stochastic_scale",1.)<1.:raise ValueError("Finish stochastic ramp before refinement")
+    phase_weight=float(source.get("phase_weight",0.)) if deterministic else 0.
+    grid_weight=float(source.get("grid_weight",0.)) if deterministic else 0.
     if fingerprint!=source["cache"]: raise ValueError("Use the original PCM cache")
     hq=isinstance(ae,HQCodec)
     n=frames(a.seconds if a.seconds is not None else (4. if hq else 1.3))*HOP
@@ -1032,6 +1037,9 @@ def refine_codec(a):
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
     ae.requires_grad_(False)
     ae.decoder.requires_grad_(True)
+    if deterministic:
+        ae.decoder.noise.requires_grad_(False)
+        if ae.decoder.noise_long is not None:ae.decoder.noise_long.requires_grad_(False)
     fidelity=getattr(ae,"fidelity",False)
     if a.critic_width is None:a.critic_width=96 if fidelity else 16
     if a.adv_weight is None:a.adv_weight=1. if fidelity else .1
@@ -1040,11 +1048,12 @@ def refine_codec(a):
     if a.discriminator_every is None:a.discriminator_every=4 if fidelity else (2 if hq else 1)
     print(f"Critics: {sum(p.numel() for p in critic.parameters()):,} parameters; D every {a.discriminator_every} steps",flush=True)
     lossfn=build_loss(ae)
-    opt_g=torch.optim.AdamW(ae.decoder.parameters(),lr=a.lr,betas=(.8,.99))
+    opt_g=torch.optim.AdamW([p for p in ae.decoder.parameters() if p.requires_grad],lr=a.lr,betas=(.8,.99))
     opt_d=torch.optim.AdamW(critic.parameters(),lr=a.lr,betas=(.8,.99))
     settings=dict(crop=n,batch=a.batch,seed=a.seed,critic_width=a.critic_width,lr=a.lr,
                   adv_weight=a.adv_weight,fm_weight=a.fm_weight,warmup=a.warmup)
     if hq or a.discriminator_every!=1:settings["discriminator_every"]=a.discriminator_every
+    if deterministic:settings.update(deterministic=True,phase_weight=phase_weight,grid_weight=grid_weight)
     step=0
     if a.resume:
         ck=torch.load(a.checkpoint,map_location=a.device,weights_only=True)
@@ -1056,9 +1065,12 @@ def refine_codec(a):
         torch.set_rng_state(ck["torch_rng"].cpu())
         if a.device.startswith("cuda") and ck["cuda_rng"] is not None: torch.cuda.set_rng_state(ck["cuda_rng"].cpu(),a.device)
     def checkpoint():
+        if deterministic:
+            for key,value in ae.encoder.state_dict().items():
+                if not torch.equal(value.detach().cpu(),source["model"]["encoder."+key]):raise RuntimeError("Frozen encoder changed: "+key)
         save_checkpoint(a.checkpoint,dict(kind="rave-offline-v1",stage="refinement",config=source["config"],
             cache=fingerprint,holdout=source["holdout"],parent_hash=source_hash,settings=settings,
-            step=step,model=ae.state_dict(),critic=critic.state_dict(),optimizer_g=opt_g.state_dict(),
+            step=step,structure_only=deterministic,stochastic_scale=source.get("stochastic_scale",1.),phase_weight=phase_weight,grid_weight=grid_weight,model=ae.state_dict(),critic=critic.state_dict(),optimizer_g=opt_g.state_dict(),
             optimizer_d=opt_d.state_dict(),rng=train_set.rng.getstate(),torch_rng=torch.get_rng_state(),
             cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None))
     initial=step
@@ -1070,12 +1082,15 @@ def refine_codec(a):
     stop,previous=stop_handler()
     print(f"{'HQ' if hq else 'Experimental legacy'} refinement: {SR} Hz, frozen encoder, {a.warmup} discriminator-only warmup steps",flush=True)
     try:
+        if step==0:
+            ae.eval()
+            preview_panel(a,ae,va,out,0,monitor,n)
         while training_active(a,step,start,stop):
             x=train_set.batch(a.batch).transpose(1,2).contiguous().to(a.device)
             # FP32 by default for this experimental adversarial phase.
             if hq:x,_=augment_stereo(x,x)
             stats=refine_update(ae,critic,x,opt_g,opt_d,lossfn,a.adv_weight,a.fm_weight,step>=a.warmup,
-                                step<a.warmup or (step-a.warmup)%a.discriminator_every==0)
+                                step<a.warmup or (step-a.warmup)%a.discriminator_every==0,decode_noise=False if deterministic else None,phase_weight=phase_weight,grid_weight=grid_weight)
             step+=1
             eta=progress.report(step,a.every,last_save)
             if step==initial+1 or step%a.log_every==0 or eta is not None:
@@ -1085,7 +1100,7 @@ def refine_codec(a):
             if step==initial+1 or step%a.every==0 or time.monotonic()-last_save>=300 or not training_active(a,step,start,stop):
                 ae.eval()
                 with torch.no_grad():
-                    y=ae.decode(ae.encode(fixed))
+                    y=ae.decode(ae.encode(fixed),noise=False) if deterministic else ae.decode(ae.encode(fixed))
                     val=lossfn(fixed,y).item()
                 checkpoint()
                 if a.keep_every and step%a.keep_every==0:
@@ -1921,6 +1936,7 @@ def main():
     q.add_argument("--rates",type=positive,nargs="+",default=[1e-4,3e-5,1e-5]); q.add_argument("--steps",type=integer,default=300)
     q.add_argument("--per-source",type=integer,default=2); q.add_argument("--seed",type=int,default=42)
     q = command("refine-codec",refine_codec)
+    q.add_argument("--deterministic",action="store_true",help="Refine a structure-only codec without introducing stochastic excitation or changing encoder")
     q.add_argument("cache"); q.add_argument("checkpoint"); q.add_argument("--codec",required=True)
     q.add_argument("--seconds",type=positive); q.add_argument("--batch",type=integer,default=8)
     q.add_argument("--critic-width",type=integer); q.add_argument("--warmup",type=int,default=500)
