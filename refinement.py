@@ -49,7 +49,7 @@ def generator_losses(real,fake,relative=False,fidelity=False):
            for (_,rs),(_,fs) in zip(real,fake))/len(real)
     return adv,fm
 
-def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_generator=True,update_discriminator=True,decode_noise=None):
+def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_generator=True,update_discriminator=True,decode_noise=None,phase_weight=0.,grid_weight=0.):
     # Use the exact representation cached by prepare (posterior mean).
     ae.eval()
     with torch.no_grad(): z=ae.encode(x)
@@ -74,17 +74,37 @@ def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_gen
     opt_g.zero_grad(set_to_none=True)
     ae.decoder.train()
     try:
-        y=decode()
+        if grid_weight:
+            y,slow=ae.decode(z,noise=False,return_slow=True)
+        else:y=decode()
         with torch.no_grad(): real=critic(target)
         adv,fm=generator_losses(real,critic(crop(y)),relative=hq,fidelity=getattr(critic,"fidelity",False))
         recon=lossfn(x,y)
         loss=recon+adv_weight*adv+fm_weight*fm
+        phase=grid_slow=grid_full=recon.new_zeros(())
+        if phase_weight:
+            def relative_mse(u,v):
+                u,v=u.float(),v.float()
+                power=u.square().mean((1,2)).detach().clamp_min(1e-8)
+                return ((u-v).square().mean((1,2))/power).mean()
+            pred=crop(y)
+            phase=.5*(relative_mse(target,pred)+relative_mse(target.diff(dim=-1),pred.diff(dim=-1)))
+            loss=loss+phase_weight*phase
+        if grid_weight:
+            import math
+            from grid_loss import excess_grid_loss
+            periods=sorted(set([16,ae.transient_stride,ae.hop]+[16*math.prod(ae.ratios[:k]) for k in range(1,len(ae.ratios)+1)]))
+            grid_slow=excess_grid_loss(target,crop(slow),periods)
+            grid_full=excess_grid_loss(target,crop(y),periods)
+            loss=loss+.5*grid_weight*(grid_slow+grid_full)
         if not torch.isfinite(loss): raise RuntimeError("Nonfinite refinement loss")
         loss.backward()
         nn.utils.clip_grad_norm_(ae.decoder.parameters(),5,error_if_nonfinite=True)
         opt_g.step()
     finally: critic.requires_grad_(True)
     result=dict(loss=loss.item(),recon=recon.item(),adversarial=adv.item(),feature_matching=fm.item())
+    if phase_weight:result["phase_error"]=phase.item()
+    if grid_weight:result.update(grid_slow=grid_slow.item(),grid_full=grid_full.item())
     if dloss is not None:result["discriminator"]=dloss.item()
     return result
 
