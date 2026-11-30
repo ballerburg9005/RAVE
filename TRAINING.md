@@ -623,3 +623,38 @@ flag explicitly acknowledges that stochastic training was not performed;
 it is not a perceptual quality certification. Never resume codec training
 on the exact file referenced by a prepared latent cache. Do not start
 prior training automatically from a poorly reconstructing codec.
+
+
+## Full-corpus deterministic adversarial refinement
+
+```bash
+git pull && python asmr.py refine-codec pcm48 runs/money48-gan.pt --codec runs/money48-selected.pt --deterministic --seconds 6 --batch 1 --minutes 60 --warmup 200 --lr 5e-5 --adv-weight 1 --fm-weight 10 --every 500 --keep-every 500
+```
+
+Uses randomly selected windows from the full corpus, not the capacity
+test. The encoder and unused stochastic noise modules are frozen;
+the original reconstruction, phase-sensitive and grid-modulation
+objectives are retained. All thirteen fidelity critics remain enabled
+(default width 96), with a 200-update discriminator-only warmup and
+subsequent discriminator updates every four steps. The lower generator
+and discriminator learning rate and feature matching weight are
+conservative experimental choices, not a tuned optimum.
+
+The step-0 matched preview is produced before any training. Compare
+`runs/money48-gan-samples/step-0.wav`, later step WAVs and
+`step-0.reference.wav`. The panel uses the same fixed selection
+algorithm, source split, seed and duration as the money run. Numeric
+telemetry is automatically published if enabled. Intermediate checkpoints
+are retained every 500 updates, so a worse final result need not be used.
+Resume with identical options and `--resume`; time budget is per
+invocation. Never overwrite the source checkpoint while refining.
+The saved checkpoint explicitly retains structure-only status, so
+latent preparation still requires `--diagnostic-codec`. No stochastic
+noise is added in training or reconstruction. The encoder is checked
+against the original state at every checkpoint; latent values are
+therefore unchanged for the same PCM and inference settings, although
+the cache still binds to the complete checkpoint hash.
+
+This is normal full-corpus phase-2 training, not a proof of perceptual
+transparency. Compare natural texture, transients and stereo against
+the original reconstruction, and stop or adjust if quality regresses.
