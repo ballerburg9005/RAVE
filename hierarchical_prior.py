@@ -41,7 +41,7 @@ class Hierarchy(nn.Module):
         self.dim=config["dim"]
         self.rank=config["rank"]
         self.coarse=FlowTransformer(config["width"],config["layers"],self.rank,1,True)
-        self.detail=DetailFlow(config["width"],config["layers"],self.dim)
+        self.detail=DetailFlow(config.get("detail_width",config["width"]),config["layers"],self.dim,patch=config.get("detail_patch",4))
         self.register_buffer("center",torch.zeros(self.block*self.dim))
         self.register_buffer("basis",torch.zeros(self.block*self.dim,self.rank))
         self.register_buffer("scale",torch.ones(self.rank))
@@ -153,6 +153,21 @@ def train(a):
     n=math.ceil(asmr.frames(a.seconds)/block)*block
     if n//block<4:raise ValueError("Need at least four event blocks")
     config=dict(block=block,dim=asmr.DIM,rank=a.rank,width=a.width,layers=a.layers)
+    # A linear velocity head narrower than its output leaves a fixed
+    # subspace of the initial noise invariant under the flow.
+    if a.resume:
+        previous_config=torch.load(a.checkpoint,map_location="cpu",weights_only=True)["config"]
+        detail_patch=a.detail_patch if a.detail_patch is not None else previous_config.get("detail_patch",4)
+        detail_width=a.detail_width if a.detail_width is not None else previous_config.get("detail_width",a.width)
+    else:
+        detail_patch=a.detail_patch if a.detail_patch is not None else (4 if asmr.DIM*4<=a.width else 1)
+        detail_width=a.detail_width if a.detail_width is not None else max(a.width,math.ceil(asmr.DIM*detail_patch/64)*64)
+    if block%detail_patch:raise ValueError("Event block must align with detail patch")
+    if detail_width<asmr.DIM*detail_patch:
+        raise ValueError("Rank-limited detail velocity: use a fresh run with --detail-patch 1 and --detail-width >= latent dimension")
+    if detail_patch!=4 or detail_width!=a.width:
+        config.update(detail_patch=detail_patch,detail_width=detail_width)
+    print(f"Detail flow: patch {detail_patch}, input/output {asmr.DIM*detail_patch}, width {detail_width}",flush=True)
     tr,va=asmr.split_entries(m["entries"],n,a.seed,set(m["holdout"]))
     mean,std=[x.to(a.device) for x in asmr.stats(a.cache,tr)]
     train_set=asmr.Windows(a.cache,tr,n,a.seed+1)
@@ -215,7 +230,9 @@ def train(a):
             if step%20==0:monitor.scalars(step,**{"train/coarse":c.detach().item(),"train/detail":r.detach().item()})
             if step==initial+1 or step%a.every==0 or time.monotonic()-last>=300:
                 save();preview();last=time.monotonic()
-        if step>initial:save()
+        if step>initial:
+            save()
+            if step!=initial+1 and step%a.every!=0:preview()
     finally:
         monitor.close();signal.signal(signal.SIGINT,previous)
 
@@ -253,6 +270,8 @@ def main():
     t.add_argument("--event-seconds",type=asmr.positive,default=1.36)
     t.add_argument("--rank",type=asmr.integer,default=64)
     t.add_argument("--width",type=asmr.integer,default=256)
+    t.add_argument("--detail-width",type=asmr.integer,help="Independent detail transformer width, at least patch * latent dim")
+    t.add_argument("--detail-patch",type=int,choices=[1,2,4],help="Detail patch length; auto selects a full-rank geometry for wide latents")
     t.add_argument("--layers",type=asmr.integer,default=8)
     t.add_argument("--batch",type=asmr.integer,default=4)
     t.add_argument("--lr",type=asmr.positive,default=3e-4)
