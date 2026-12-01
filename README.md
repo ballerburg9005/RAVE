@@ -18,19 +18,52 @@ The working hypothesis is that an ordered sequence of related sounds (often arou
 
 The target audio includes deliberate physical gestures, quiet whispers, fine friction and crinkling, convincing spatial proximity, long pauses, and sparse sharp signed microtransients down to about 0.3 ms. It is not enough to generate shuffled fragments, alternating stereo panning, or realistic background noise. Some useful randomness is desirable, particularly for a separate artist-controlled texture-layer mode.
 
-## Current implementation and experimental status
+## Current implementation and experimental status (2026-12-01)
 
 | Component | Status |
 | --- | --- |
-| RAVE-derived stereo waveform codec and HQ staged training | Implemented; reduced-rate fidelity remains inadequate for final ASMR |
-| Flat 60-second flow/DiT prior | Implemented; 12 kHz experiments show some longer spatial/action structure but diffuse output |
-| PCA scaffold + acoustic detail flow | Implemented; conditioning dependence does not prove action semantics |
-| Autoregressive continuous event planner | Experimental implementation with causal six-minute history |
-| Predictive nonlinear gesture tokenizer | Experimental representation; not yet a complete replacement generator |
-| Native-rate fidelity-v2 objective | Implemented; controlled capacity baseline |
-| Dual-rate microtransient codec (fidelity-v3) | Implemented, opt-in; isolated CPU tests, complete CUDA/perceptual verification still required |
-| Multi-rate prior optimized for sparse microtransients | Research target |
-| Listener reward and state-aware guidance | Feedback capture exists; learned reward/guidance remains research |
+| Native 48 kHz stereo dual-rate convolutional codec | Full-corpus CUDA training completed; owner reports near-reference crispness on listened examples, with occasional localized defects. Not proven transparent. |
+| Deterministic adversarial refinement | Implemented and tested on the full corpus; mostly texture/periodicity improvements, with some waveform-accuracy tradeoffs. |
+| Flat 60-second flow/DiT prior | Earlier 12 kHz baseline; diffuse output, not the final fidelity target. |
+| PCA scaffold + acoustic detail flow | Corrected native-rate model training successfully; recognizable acoustic activity, fidelity and continuity still limited. |
+| Autoregressive continuous event planner | Implemented experimental hybrid with a causal long-history planner and conditional acoustic flow. |
+| Predictive nonlinear gesture tokenizer | Experimental representation, not a complete generator. |
+| Joint global-local multirate autoregressive transformer | Implemented, diffusion-free, continuous mixture-density prediction; small diagnostic tested, full-corpus generation not yet validated. |
+| Explicit learned behavioral hierarchy (seconds to minutes) | Research direction; not an implemented capability of the global-local transformer. |
+| Listener reward and state-aware guidance | Feedback capture exists; learned reward/guidance remains research. |
+
+### Architecture in brief
+
+The native-rate system is a **fidelity-first dual-rate residual convolutional audio autoencoder with hierarchical continuous latent generative priors**. Its codec has approximately 30.1 million parameters, a joint-stereo 16-band PQMF signal path, dilated residual convolutional blocks and a dedicated sample-domain microtransient residual renderer. It supports a variational posterior but the accepted experiment uses deterministic mean latents, with no KL optimization or injected decoder excitation.
+
+| Representation | Dimensions | Rate / spacing |
+| --- | ---: | --- |
+| Structural latent | 128 | 46.875 Hz / 21.33 ms |
+| Microtransient latent | 16 | 750 Hz / 1.33 ms |
+| Packed frame | 384 | 46.875 Hz |
+| PCA event scaffold (flow baseline) | 64 | 1.365 s per block |
+| Flow context | 44 event blocks / 2816 packed frames | 60.07 s |
+
+The fast latent rate does not limit individual reconstructed pulse widths to 1.33 ms. The waveform decoder learns within-frame morphology. The packed representation carries 18,000 scalar coordinates/s, 24 times the 12 kHz baseline's 750; this is coordinate count, not measured entropy or compressed bitrate.
+
+```mermaid
+flowchart TD
+    X[Native stereo waveform] --> E[Dual-rate convolutional encoder]
+    E --> S[Slow structure]
+    E --> F[Fast transient latents]
+    S --> D[Multiband slow decoder]
+    S --> R[Sample-domain residual renderer]
+    F --> R
+    D --> Y[Summed stereo waveform]
+    R --> Y
+```
+
+Two distinct native-rate prior approaches are being evaluated:
+
+- **Working flow baseline:** PCA coarse scaffold plus full-resolution conditional rectified-flow transformer over the orthogonal residual. Generate long sessions by overlapping known-prefix continuation. The corrected detail head uses patch 1 / width 512, avoiding a fixed rank-deficient velocity subspace at packed dimension 384.
+- **Experimental non-diffusion prior:** a global causal transformer predicts slow vectors and conditions a local causal transformer that sequentially samples the sixteen fast subframes per slow frame. The sampled packed frame returns to global history. Both levels are trained jointly using continuous Gaussian-mixture likelihood. No discrete tokenization or iterative flow solver. A separate learned behavior-level planner is still a research direction.
+
+The hybrid autoregressive event planner with conditional flow is a third, separate path, not the same as the joint diffusion-free transformer. See [TRAINING.md](TRAINING.md#native-48-khz-current-workflow-december-2026) and [RESEARCH.md](RESEARCH.md#11-native-rate-findings-and-next-research-questions-december-2026).
 
 ## Setup (Linux, RTX 3090)
 
@@ -48,35 +81,21 @@ Each shell command in this project is intentionally on one physical line, suitab
 
 Use recordings you have permission to process. Preserve the best available native audio stream rather than transcoding to MP3; decode directly to stereo float PCM. Do not apply generic denoising, automatic gain normalization or peak limiting as dataset preparation.
 
-## Current next steps: native-rate fidelity gate
+## Current workflow: native-rate codec and prior
 
-As of the 2026-11-29 experiment, finish the bounded fidelity-v2 baseline (do not change its objective mid-run). It is a diagnostic, not a production checkpoint. If the test cache does not already exist:
+The current corpus contains 63.48 hours of audio in 1,963 chronological cache chunks from 150 recordings (128 training, 22 held out). The latest reconstruction run continued the selected full-corpus codec for nine hours without the experimental grid penalty. It reached 102,192 additional updates; held-out objective 2.531, fixed-panel waveform SNR 7.620 dB and fine-structure correlation 0.9012. Subsequent deterministic GAN refinement improved some spectral and periodic-artifact measures but did not consistently improve waveform accuracy.
 
-```sh
-python asmr.py ingest ~/ASMR pcm48-test --rate 48000 --limit 6 --max-file-minutes 5
-```
-
-Then verify the new microtransient branch on the actual GPU:
+The current frozen experiment is `runs/codec48-v2-frozen.pt`, prepared cache `lat48-v2`, prior `runs/hier48-v2.pt`. Reuse these exact files, not similarly named old checkpoints. These are local paths from the research workstation, not weights distributed with the repository.
 
 ```sh
-git pull --ff-only
-python preflight48.py pcm48-test runs/preflight48-micro --batch 2 --transient-dim 16 --transient-stride 64 --phase2
+df -h .
+python hierarchical_prior.py generate runs/hier48-v2.pt hier48-v2-listen.wav --codec runs/codec48-v2-frozen.pt --seconds 300 --steps 64 --seed 20
+mpv hier48-v2-listen.wav
 ```
 
-Compare on identical fixed examples:
+At the 180,000-step snapshot, the detail validation loss was 0.4344 (0.4616 after the initial 45 minutes). The owner hears improving acoustic activity but generation remains substantially less faithful than codec-only reconstruction. The ongoing five-hour flow experiment is a baseline, not a commitment to train diffusion for days. The next priority is a bounded full-corpus global-local autoregressive comparison before allocating a multi-day prior budget.
 
-```sh
-python asmr.py capacity-test pcm48-test runs/capacity48-micro --transient-dim 16 --transient-stride 64 --minutes 180 --every 2000
-```
-
-If random excerpts do not contain the characteristic spikes, run a paired source-selected challenge:
-
-```sh
-python asmr.py capacity-test pcm48-test runs/capacity48-v2-challenge --transient-challenge --score-seconds 3 --minutes 60 --every 2000
-python asmr.py capacity-test pcm48-test runs/capacity48-micro-challenge --transient-dim 16 --transient-stride 64 --transient-challenge --score-seconds 3 --minutes 60 --every 2000
-```
-
-Run GPU experiments separately. A passed preflight means execution works, not that the audio is good. Compare paired native WAVs, signed-event width/timing/amplitude, missing and spurious pulses, active frequency energy, stereo coherence and waveform/attack fidelity. Challenge clips are deliberately selected, not representative of natural event prevalence. No multi-day HQ training until the capacity and held-out gates are convincing. See [technical details](TRAINING.md#dual-rate-native-48-khz-microtransient-codec-opt-in-fidelity-v3).
+For new training, checkpoint selection, exact commands, safe resume and disk requirements, use the [current workflow](TRAINING.md#native-48-khz-current-workflow-december-2026). Earlier capacity/preflight and 12 kHz experiments are historical controls, not required steps to repeat for the current checkpoint.
 
 ## Reduced-rate sequence research
 
