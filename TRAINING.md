@@ -1,6 +1,6 @@
 # Technical training manual
 
-For current priorities and a short command sequence, see [README.md](README.md). For the canonical ASMR research specification see [RESEARCH.md](RESEARCH.md). This manual retains the full earlier experiment history and technical instructions. Later sections supersede earlier experimental defaults; do not execute all sections sequentially. In particular the original small 12 kHz example and early time caps are historical, and the current 48 kHz fidelity-v3 gate is near the end. All shell commands are one physical line.
+For current priorities and a short command sequence, see [README.md](README.md). For the canonical ASMR research specification see [RESEARCH.md](RESEARCH.md). This manual retains the full earlier experiment history and technical instructions. Later sections supersede earlier experimental defaults; do not execute all sections sequentially. In particular the original small 12 kHz example and early time caps are historical, and the [current native 48 kHz workflow](#native-48-khz-current-workflow-december-2026) supersedes the early fidelity gates. All shell commands are one physical line.
 
 ## Install (Linux, RTX 3090)
 ```sh
@@ -658,3 +658,209 @@ the cache still binds to the complete checkpoint hash.
 This is normal full-corpus phase-2 training, not a proof of perceptual
 transparency. Compare natural texture, transients and stereo against
 the original reconstruction, and stop or adjust if quality regresses.
+
+
+## Native 48 kHz current workflow (December 2026)
+
+**Current research workstation snapshot, 2026-12-01.** These are the actual
+full-corpus experimental paths, not mandatory filenames for new users.
+The native-rate gate is sufficiently convincing for prior research,
+not a declaration of transparent reconstruction or successful ASMR synthesis.
+The earlier 12 kHz, capacity and preflight commands are historical controls.
+
+### Model geometry and fidelity contract
+
+- 48,000 samples/s, joint stereo; 16 PQMF bands per ear; base width 96,
+  depth 3, full residual signal path, transposed-convolution upsampling.
+  Approximately 30.06M codec parameters.
+- Slow posterior mean: 128 coordinates every 1024 samples (46.875 Hz);
+  fast posterior mean: 16 coordinates every 64 samples (750 Hz).
+  Chronological fast subframes are packed with each slow frame to width 384.
+  Decoder adds a learned sample-domain residual to the reconstructed
+  multiband base. No raw waveform skip.
+- Fidelity-v3 and phase weight 2 preserve native multiresolution magnitude,
+  signed waveform/slope, spatial relationships, short peak/RMS/attack
+  morphology and subband structure. Deterministic structure-only operation:
+  posterior noise, KL optimization and decoder noise excitation are disabled.
+  The architecture supports a variational posterior; the trained model
+  should be described as a deterministic autoencoder, not a regularized VAE.
+- Grid weight 0 is the selected experimental continuation. No preprocessing
+  denoising, peak limiting, speech isolation or artificial treble boosts.
+  Static-like microphone contact and breathing may be desired signal.
+  Do not change sampling to preferentially target presumed artifacts.
+
+### Current checkpoints and run lineage
+
+| Path | Meaning |
+| --- | --- |
+| `pcm48` | Native full corpus; 150 recordings, 128 train / 22 held out |
+| `runs/money48-selected.pt` | Selected initial deterministic codec, step 101953 |
+| `runs/money48-grid-off.pt` | Continued deterministic codec, grid penalty disabled, step 102192 after nine-hour continuation |
+| `runs/money48-v2-gan.pt` | Second deterministic decoder-only adversarial refinement |
+| `runs/codec48-v2-frozen.pt` | Immutable copy of the selected refined checkpoint |
+| `lat48-v2` | Exact frozen codec cache, 1963 chunks / 63.48 audio hours |
+| `runs/hier48-v2.pt` | Corrected hierarchical flow baseline |
+| `runs/hier48-fixed.pt` / `lat48-frozen` | Earlier corrected flow baseline on the previous codec; retain separately |
+
+The new cache has approximately 8.23 GB of raw float16 latent payload
+(63.48 h × 18,000 coordinates/s × 2 bytes), excluding metadata and alignment.
+Check `df -h .` before creating another cache or retaining large checkpoints.
+A previous full-disk error interrupted an earlier hierarchy run. Atomic
+checkpoint replacement requires room for both existing and temporary copies.
+Do not indiscriminately remove unique checkpoints, frozen dependencies or
+source files. Avoid `--keep-every` for long GAN runs unless disk is budgeted.
+
+### Reproduce the latest codec continuation (historical; already completed)
+
+The grid-off fork was initialized from the selected initial codec with a
+fresh optimizer; its later nine-hour continuation resumed that optimizer.
+Do not run this command against the current checkpoint merely to reproduce
+a historical result; it would add another nine hours:
+
+```sh
+python asmr.py train-codec pcm48 runs/money48-grid-off.pt --resume --architecture hq --structure-only --seconds 6 --batch 2 --phase-weight 2 --grid-weight 0 --minutes 540 --every 10000 --validation-minutes 30
+```
+
+Listen to the paired native output and reference:
+
+```sh
+mpv runs/money48-grid-off-samples/step-102192.reference.wav runs/money48-grid-off-samples/step-102192.wav
+```
+
+The second GAN refinement was launched with the following settings and
+stopped gracefully when the owner judged further progress minimal:
+
+```sh
+python asmr.py refine-codec pcm48 runs/money48-v2-gan.pt --codec runs/money48-grid-off.pt --deterministic --seconds 6 --batch 1 --minutes 300 --warmup 200 --lr 5e-5 --adv-weight 1 --fm-weight 10 --every 2000
+```
+
+This uses all 13 fidelity critics, width 96, FP32 and discriminator
+updates every fourth generator update after warmup. Batch 1 and reduced
+critic update frequency are explicit computational compromises; the
+waveform codec geometry is not reduced. Feature matching 10 is below the
+fidelity default 20, an optimization balance, not a proven optimum.
+The encoder and stochastic noise modules stay frozen; the source phase
+and grid weights are inherited. Decoder-only refinement cannot reliably
+recover information absent from the encoded representation. Listen before
+selecting a checkpoint, since adversarial perceptual improvement can
+coexist with regression in waveform metrics.
+
+### Corrected hierarchical flow baseline
+
+For a new immutable codec and new cache only (the paths below already exist
+on the research workstation):
+
+```sh
+cp -n runs/money48-v2-gan.pt runs/codec48-v2-frozen.pt
+python asmr.py prepare pcm48 lat48-v2 --codec runs/codec48-v2-frozen.pt --diagnostic-codec
+python hierarchical_prior.py train lat48-v2 runs/hier48-v2.pt --codec runs/codec48-v2-frozen.pt --detail-patch 1 --detail-width 512 --batch 1 --minutes 45 --every 2000
+```
+
+Verify the frozen copy if it already exists: `cp -n` does not overwrite
+it. The preparation flag is an explicit acknowledgement of deterministic
+codec training, not permission to bypass identity/split checks. Do not
+reuse an older cache with a different codec hash, even when only the
+decoder changed. Cache preparation took about 7.4 minutes in this run.
+
+For the ongoing five-hour experiment, the initial 45 minutes reached
+37,133 updates, and the continuation command was:
+
+```sh
+python hierarchical_prior.py train lat48-v2 runs/hier48-v2.pt --codec runs/codec48-v2-frozen.pt --detail-patch 1 --detail-width 512 --batch 1 --minutes 255 --every 5000 --resume
+```
+
+`--minutes` is additional time per invocation. Resume requires matching
+geometry, cache, seed and batch; leave the learning rate unchanged for a
+controlled continuation. It restores optimizer, EMA and RNG state.
+Ctrl+C once requests a graceful stop/save; allow the process to return
+before starting another writer. The hierarchy currently logs training
+scalars every 20 updates and prints only on preview/save boundaries
+(every N updates or about five minutes). A silent terminal is not
+necessarily stuck; use `nvidia-smi -l 2` or TensorBoard.
+
+```sh
+tensorboard --logdir runs/tensorboard --port 6006
+python training_report.py --publish --metrics-only
+python hierarchical_prior.py generate runs/hier48-v2.pt hier48-v2-5h.wav --codec runs/codec48-v2-frozen.pt --seconds 300 --steps 64 --seed 20
+mpv hier48-v2-5h.wav
+```
+
+Generation uses EMA weights, Heun sampling (two velocity evaluations
+per nominal step), 60.07 s windows and a roughly 20 s known-prefix
+overlap. It is conditional continuation, not an explicit multi-minute
+session memory. Use more than one seed (e.g. 20 and 1000). Training uses
+a single random flow time/noise sample per branch per update, not 64
+solver iterations; iterative sampling cost is an inference expense.
+
+**Important rank correction:** the original packed 48 kHz detail model
+used patch 4, input/output 1536 and hidden width 256. A fixed linear
+velocity head cannot span that output space, leaving a fixed component
+of initial noise outside its range (modulo projection and affine bias).
+Increasing training time alone cannot fix that restriction. The current
+patch 1, input/output 384, width 512 model removes this particular
+architectural rank ceiling; it does not guarantee that learned weights
+achieve full effective rank. The coarse transformer remains width 256,
+rank 64, eight layers per branch, approximately 51.85M total parameters.
+Old broken geometry can be loaded for historical generation but not
+resumed as the corrected model.
+
+The PCA basis is fit on normalized training latents only; each event
+block is 64 packed frames (1.365 s) or 24,576 coordinates. The scaffold
+explains 26.5% of fitted normalized variance in the v2 experiment.
+Orthogonally projected residual detail represents the rest, including
+potentially meaningful structure as well as fine acoustics. PCA is not
+a learned action tokenizer. Compare intact versus reversed unknown
+scaffolds on identical held-out noise and masks, not raw losses across
+different codec representations.
+
+### Next bounded experiment: joint global-local autoregression
+
+The non-diffusion model already exists in `multirate_transformer.py`.
+Use the current frozen codec/cache to avoid confounding a codec change
+with a prior change. Its global stream advances once per packed block,
+predicts the next 128-coordinate slow vector with a Gaussian mixture,
+and passes its state and sampled slow vector to the local stream.
+The local stream emits sixteen 16-coordinate fast vectors sequentially,
+then the completed packed block returns to global history. Both losses
+are jointly optimized. The categorical mixture index is shared across
+each predicted vector; conditional covariance within a component is
+diagonal. This is not a discrete codec.
+
+A proposed full-corpus pilot, **not yet benchmarked or run at this
+geometry**, starts with a shorter context to test acoustic learning
+without paying the full long-context cost immediately:
+
+```sh
+python multirate_transformer.py train lat48-v2 runs/multirate48-v2-pilot --codec runs/codec48-v2-frozen.pt --latent-cache --context 512 --width 192 --layers 4 --local-width 96 --local-layers 2 --components 8 --batch 1 --val-clips 4 --minutes 60 --every 2000
+python multirate_transformer.py generate runs/multirate48-v2-pilot/transformer.pt multirate48-v2-pilot.wav --codec runs/codec48-v2-frozen.pt --seconds 10 --seed 20
+```
+
+512 global positions cover 10.92 s, not enough to test minutes-scale
+behavior. Scale separately to 2816 positions (60.07 s) after a measured
+memory/throughput and audio check; changing context requires a new
+compatible run. The local autoregressive generator still samples at
+750 steps per audio second, so real-time generation is not established.
+Do not infer efficiency from parameter count alone. Evaluate GPU-hours,
+held-out likelihood, teacher-forced conditional behavior and free
+generation. If this pilot fails, distinguish insufficient model
+capacity, short context, distribution-head limitations and autoregressive
+error accumulation before rejecting the general multirate factorization.
+A separate slowly updated nonlinear behavioral representation remains
+research, not an existing feature of this implementation.
+
+### What to measure next
+
+Compare source vs codec first, then codec vs freely generated sound;
+otherwise a clearer decoder can expose a prior's errors rather than
+cure them. Use fixed and rotating examples, several seeds, unchanged
+playback gain and multi-minute listening. Distinguish genuinely natural
+quietness from underactivity; source recordings can contain near-constant
+breathing/fiddling and other subtle events, while initiation and maintenance
+may require periods of restraint. Do not impose event-density targets
+or manually amplify latent variation based on one sample.
+
+See [the research update](RESEARCH.md#11-native-rate-findings-and-next-research-questions-december-2026)
+and [the historical numerical record](RESEARCH-HISTORY.md) for current
+findings. The full-corpus prior remains the dominant perceptual limitation;
+the comparative efficiency and eventual quality of the new autoregressive
+model are open questions.
