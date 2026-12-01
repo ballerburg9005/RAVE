@@ -144,6 +144,7 @@ class Hierarchy(nn.Module):
 
 
 def train(a):
+    from training_report import auto_publish
     asmr.check_checkpoint(a)
     m,fingerprint=asmr.read_cache(a.cache)
     if asmr.file_hash(a.codec)!=m["codec_hash"]:raise ValueError("Wrong frozen codec")
@@ -230,11 +231,13 @@ def train(a):
             if step%20==0:monitor.scalars(step,**{"train/coarse":c.detach().item(),"train/detail":r.detach().item()})
             if step==initial+1 or step%a.every==0 or time.monotonic()-last>=300:
                 save();preview();last=time.monotonic()
+                auto_publish()
         if step>initial:
             save()
             if step!=initial+1 and step%a.every!=0:preview()
     finally:
         monitor.close();signal.signal(signal.SIGINT,previous)
+    auto_publish(force=True)
 
 
 @torch.inference_mode()
