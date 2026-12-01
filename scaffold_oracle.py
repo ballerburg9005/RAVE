@@ -41,6 +41,7 @@ def acoustic_profile(x,sr):
 
 @torch.inference_mode()
 def run(a):
+    from training_report import auto_publish
     m,fingerprint=asmr.read_cache(a.cache)
     h,ck,digest=frozen(a.hierarchy,a.device)
     if ck["cache"]!=fingerprint or ck["codec_hash"]!=asmr.file_hash(a.codec):
@@ -112,6 +113,7 @@ def run(a):
         asmr.atomic_json(out/"report.json",dict(kind="scaffold-oracle-v1",hierarchy_hash=digest,
                          hierarchy_step=ck["step"],sample_rate=asmr.SR,steps=a.steps,clips=report))
         print(f"Comparison {i+1}/{min(a.clips,len(sources))}: {folder}",flush=True)
+    auto_publish(force=True)
 
 
 def main():
