@@ -864,3 +864,42 @@ and [the historical numerical record](RESEARCH-HISTORY.md) for current
 findings. The full-corpus prior remains the dominant perceptual limitation;
 the comparative efficiency and eventual quality of the new autoregressive
 model are open questions.
+
+
+### Native conditional slow/fast flow (2026-12-02)
+
+The completed PCA hierarchy (234876 updates) remains grainy; real-PCA
+oracle detail is still degraded. The one-hour global-local GMM pilot
+(155377 updates) produced severe intermittent noise despite improving
+teacher-forced likelihood. Fast full/history-only mean MSE was
+.17885/.18071, so the added current slow conditioning improved MSE only
+about 1%. Neither result establishes a fundamental codec capacity limit.
+
+`native_multirate_flow.py` is a new independent prior with no PCA:
+a structural flow predicts 128 slow coordinates, then a conditional
+flow jointly generates all 256 packed fast coordinates per frame.
+A shared fast-time convolution explicitly sees adjacent 750 Hz subframes;
+full-rank input/output paths remain intact. Each branch has its own
+coordinate-averaged velocity loss. No GMM independence assumption or
+fast-frame autoregressive rollout. Clean slow conditioning during training
+is an intentional factorization; generated slow guides may still be
+out of distribution. No change to codec, latents, source or existing prior.
+This is an architectural hypothesis, not a demonstrated fidelity fix.
+
+```sh
+python -m unittest discover -s tests -p test_native_multirate_flow.py
+python native_multirate_flow.py train lat48-v2 runs/nativeflow48.pt --codec runs/codec48-v2-frozen.pt --context 512 --batch 2 --minutes 45 --every 4000
+python native_multirate_flow.py generate runs/nativeflow48.pt nativeflow48.wav --codec runs/codec48-v2-frozen.pt --seconds 10 --steps 64 --seed 20
+```
+
+The 512-frame context is 10.92 s; slow/fast widths 256/384, four
+layers each. Fixed diverse held-out previews compare codec-only,
+zero-fast ablation, real-slow generated-fast and free generation.
+The oracle uses the actual slow codec coordinates instead of the PCA
+scaffold. Inspect `runs/nativeflow48-samples/clip-01` (and clips 02/03)
+for these WAVs at validation boundaries. Live ETA, TensorBoard, atomic
+resume checkpoints and opt-in numeric telemetry are integrated.
+Resume with identical arguments and `--resume`; the time budget is
+additional. Do not extend to long-context/multi-day training until
+short clips and real-slow conditional rendering demonstrate useful
+fidelity. Syntax checked remotely; full CUDA and perceptual tests pending.
