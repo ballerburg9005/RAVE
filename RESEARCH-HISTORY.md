@@ -109,3 +109,116 @@ User requirement for the next codec: prioritize fine-grained acoustic fidelity, 
 Reference the archived RAVE v2 configuration (width 96, latent width 128, full residual strength, transposed convolution, 16 PQMF bands, relative squared and logarithmic spectral distances, substantially wider critics, longer phase one). Compare carefully against the current width 48/latent 64, residual scaling .2, resize-convolution, custom losses and compact critics. Candidate HQ geometries: base width 96–128, latent dimensions 128–256, and latent rates 46.875 or 93.75 Hz in addition to 23.4375 Hz. These are candidates, not an instruction to blindly combine all maxima; measure memory, valid receptive field, overfit capacity and held-out fidelity on the RTX 3090. Current latent frame spacing is 42.67 ms; it is not an absolute limit on transient duration, but a higher latent rate could improve event-specific information. Test original learned transposed upsampling versus resize convolution and original or trainable residual scales, stable initialization, stronger critics, and a faithful RAVE spectral-loss reference with stereo-aware additions evaluated separately. RAVE v2's noise module is optional; retain and test our correlated noise branch rather than assume it was enabled upstream. Neither indiscriminate treble boosts nor larger models alone establish fidelity.
 
 Before full training, use native-rate known excerpts, matched loudness and short-event diagnostics to distinguish representational limits (latent oracle, width/rate ablations) from decoder/objective limits (fixed encoder and alternative decoder/loss). Specifically assess peak attenuation, attack shape, subband temporal envelopes, texture statistics and stereo coherence on quiet crinkles/whispers, not only mean spectral loss or waveform SNR. Require perceptual comparison with originals at the same rate. Keep the eventual ASMR prior independent of codec architecture: regenerate latents and train new weights when encoder changes; express conditioning lengths, patch duration, receptive fields and validation horizons in physical time rather than assume current frame rate. A negative perceptual ASMR result at 12 kHz cannot falsify the temporal hypothesis if the codec loses triggering cues. The current 12 kHz checkpoint is approved for preliminary sequence experiments, not for final perceptual conclusions. No manual microphone labels required.
+
+
+## 2026-11-30 to 2026-12-01: full-corpus native-rate transition
+
+This is a dated snapshot, not a claim that the latest remote report is
+still at these steps. Numeric sources are the named files on the
+[training-report branch](https://github.com/ballerburg9005/RAVE/tree/training-report).
+The owner's listening observations are recorded separately from measured
+statistics. No independent reviewer listened to the private WAVs.
+
+### Reconstruction and refinement
+
+The native 48 kHz full-corpus model used 150 independent recordings
+(128 train, 22 held out), 128 slow dimensions at 46.875 Hz and 16 fast
+dimensions at 750 Hz, width 96, depth 3, fidelity-v3 and deterministic
+operation. The initial money run selected step 101953 after about ten
+hours. The phase-weight-2, grid-on/off forks used a common parent and
+fresh optimizers. After 1500 updates:
+
+| Metric | Grid off | Grid on |
+| --- | ---: | ---: |
+| Held-out cohort objective | 2.7894 | 2.8160 |
+| Waveform SNR (dB) | 6.8676 | 6.8096 |
+| Fine-structure correlation | 0.8832 | 0.8815 |
+| Spectral log error (dB) | 3.3396 | 3.2298 |
+| Local ILD error (dB) | 0.3653 | 0.3343 |
+| Excess grid modulation (dB) | 2.2368 | 0.6975 |
+
+The owner heard no convincing difference. Grid-off was selected to
+avoid imposing a periodicity penalty on potentially genuine sharp
+events; the grid-on run demonstrably lowered the target statistic.
+No general conclusion that the grid penalty is harmful.
+
+The nine-hour continuation of the grid-off fork finished step 102192
+(about 204k reconstruction updates including the original parent).
+The held-out objective was 2.5312, fixed-panel SNR 7.6203 dB,
+fine-structure correlation 0.9012, spectral error 2.6942 dB, local
+RMS error 0.3041 dB, ILD error 0.2920 dB and excess grid modulation
+1.3909 dB. The owner reported that reconstruction was very clear
+except for occasional localized imperfections.
+
+Second GAN run, `run-money48-v2-gan.json`, using the above checkpoint,
+frozen encoder, full 13 critics, width 96, batch 1, 6 s input,
+phase weight 2, grid 0, LR 5e-5, feature matching 10, adversarial 1,
+warmup 200, D every 4:
+
+| GAN step | SNR (dB) | Spectral error (dB) | Fine correlation | Excess grid modulation (dB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 7.6203 | 2.6942 | .90116 | 1.3909 |
+| 4000 | 7.7454 | 2.6034 | .90400 | 1.0663 |
+| 12000 | 7.6883 | 2.6654 | .90238 | .9666 |
+| 20000 | 7.5669 | 2.2619 | .89939 | .8298 |
+| 28000 | 7.4543 | 2.3978 | .89706 | .6271 |
+| 32931 | 7.5088 | 2.4731 | .89763 | .8510 |
+
+Step 32931 is a published intermediate snapshot, not the exact final
+frozen GAN checkpoint. Improvement is mixed, with reduced periodic
+texture and spectral error but later waveform-accuracy regression.
+One aligned audit excerpt continued to show very weak signed
+correlation above 12 kHz and approximately 6–7 dB energy deficit
+in the 12–16 kHz band. Do not conflate perceived crispness with
+sample-exact high-band reproduction, or generalize one audit clip
+to all recordings. Owner's later near-reference quality description
+was the reason to stop refinement and investigate generative quality.
+
+### Rank correction in the 48 kHz flow hierarchy
+
+The initial native-rate packed-flow trial inherited detail patch 4
+and hidden width 256. Output dimension was 1536, and the fixed
+linear velocity head restricted updates to a low-rank subspace
+(even accounting for the residual projection and affine bias).
+The owner heard overwhelming radio-like static. The architectural
+rank defect was corrected in commit
+[fa7cdde](https://github.com/ballerburg9005/RAVE/commit/fa7cdde61f3ba27bf3f71893927d7f88f6571a28):
+patch 1, width 512, 384-dimensional output. This removes the forced
+rank defect, not all possible learned or numerical bottlenecks.
+
+The first corrected run (35,911 updates, about 45 minutes including
+a resumed full-disk interruption) used the older GAN codec.
+The second used the new GAN codec, re-encoded the full 63.48 hours
+into 1963 chunks, and retrained from scratch. Both corrected priors
+have 51,852,736 trainable parameters, eight layers per branch,
+44 coarse event tokens and 2816 detail positions per 60.07 s window.
+
+| Report | Step | Coarse val | Detail val | Reversed-guide val | Guide benefit | Generated / reference normalized latent std |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hier48-fixed | 35911 | .34418 | .43996 | .48589 | 9.45% | .56039 / .88110 |
+| hier48-v2 | 37133 | .33907 | .46165 | .50882 | 9.27% | .55147 / .89091 |
+| hier48-v2 | 180000 | .33122 | .43443 | .48379 | 10.20% | .60198 / .89091 |
+
+Guide benefit = (reversed-guide loss - intact-guide loss) /
+reversed-guide loss. This is an ablation of conditioning dependence,
+not evidence of semantic or behavioral planning. Comparisons
+between the two codecs are descriptive: their normalized latent
+distributions are not identical. The latter v2 continuation shows
+within-representation improvement. At 180k, the detail objective
+was about 5.9% lower than at 37k; coarse progress was smaller.
+Generated variability remained below the held-out reference on
+the logged sample. These latent statistics use a fixed preview
+seed and do not measure acoustic event density or entropy directly.
+Variability fluctuates with checkpoint; e.g. at 169163 generated
+std was .67863, at 180000 .60198. Do not force it to match a target
+by simple latent rescaling.
+
+The first corrected model sounded comparatively calm but
+underactive and narrow in trigger range. The new version at 45
+minutes was clearer and more active, but jumpier; by roughly
+four hours the owner reported further improvements. Source
+recordings reportedly contain much more constant subtle activity
+than earlier outputs. The five-hour baseline was still in progress
+at the 180k snapshot. No claim of convergence or established ASMR
+efficacy. See the December research update for the rationale for
+testing joint multirate autoregression before a multi-day flow run.
