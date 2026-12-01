@@ -1,6 +1,6 @@
 # ASMR research specification
 
-**Canonical design and research requirements — consolidated 2026-11-29.** This document captures the project owner's firsthand listening experience, waveform observations and design decisions from the development discussion. Observations are not population-wide findings. Proposed mechanisms and diagnostic experiments are explicitly hypotheses. Earlier architecture decisions, literature references and exact historical metrics remain in [RESEARCH-HISTORY.md](RESEARCH-HISTORY.md); operational details are in [TRAINING.md](TRAINING.md).
+**Canonical design and research requirements — updated 2026-12-01.** This document captures the project owner's firsthand listening experience, waveform observations and design decisions from the development discussion. Observations are not population-wide findings. Proposed mechanisms and diagnostic experiments are explicitly hypotheses. Earlier architecture decisions, literature references and exact historical metrics remain in [RESEARCH-HISTORY.md](RESEARCH-HISTORY.md); operational details are in [TRAINING.md](TRAINING.md).
 
 ## 1. Objective: a receptive state, not a collection of triggers
 
@@ -80,7 +80,7 @@ A model can match pooled absolute maxima and spectral magnitude while spreading 
 
 Measure signed positive/negative extrema, local peak-to-RMS ratio, half-height width, slope, onset timing, energy concentration, polarity/asymmetry, sparse event count, missing/extra events and inter-ear co-occurrence/timing. Use source-relative thresholds, aligned waveform comparisons, active-band and per-ear measurements over sub-millisecond to 40 ms scales. Retain unmodified native waveforms. Do not maximize crest factor or impose positive skew globally.
 
-**Implementation:** fidelity-v2 preserves peak/RMS/attack energy at millisecond scales; fidelity-v3 retains the full slow branch (128 coordinates at 46.875 Hz) and adds 16 coordinates per 64 samples (750 Hz), a signed sample-domain residual decoder and explicit sub-millisecond waveform/extrema/slope supervision. Packed cache width is 384. The fast latent interval is not itself an impulse width: within-block morphology must still be learned by the decoder. A packed latent is not proof that a generic prior will sample sparse events accurately. A conditional high-rate event/detail prior is a follow-up possibility, not implemented evidence.
+**Implementation:** fidelity-v2 preserves peak/RMS/attack energy at millisecond scales; fidelity-v3 retains the full slow branch (128 coordinates at 46.875 Hz) and adds 16 coordinates per 64 samples (750 Hz), a signed sample-domain residual decoder and explicit sub-millisecond waveform/extrema/slope supervision. Packed cache width is 384. The fast latent interval is not itself an impulse width: within-block morphology must still be learned by the decoder. A packed latent is not proof that a generic prior will sample sparse events accurately. A conditional global-local high-rate autoregressive prior is implemented and has passed a small diagnostic; production-scale free generation is not yet validated.
 
 ### Spatial realism, not just panning
 
@@ -178,15 +178,204 @@ Provide interpretable numeric reports for remote review, including band/temporal
 
 ## 9. Priorities
 
-- First establish trustworthy native-rate microtransient fidelity against the current v2 control, before multi-day production.
-- Independently use the frozen reduced-rate codec for action-structure research, especially the accidental-versus-deliberate motion problem and true older-history dependence.
-- Investigate learned gesture representations and stochastic causal planning with local continuous detail; validate oracle rendering before escalating planner capacity.
-- Later train the HQ prior on the accepted new codec; use a multi-rate conditional acoustic model if the fast branch is poorly modeled by the packed prior.
+- Preserve the current native-rate deterministic codec as the reference. The owner reports excellent sharpness and near-reference quality on listened excerpts, with occasional localized defects; see the December update below.
+- Establish a substantially trained native-rate flow baseline and compare long samples across seeds. Do not mistake reduction in quietness, increased activity or lower flow loss for better ASMR.
+- Test the implemented joint global-local multirate autoregressive transformer on the same frozen full-corpus latents. Compare quality per GPU-hour and inference cost, not just parameter counts.
+- Investigate explicit learned behavioral timescales and stochastic causal planning only as justified by evidence of inadequate organization. A planner cannot repair an inadequate detail generator.
 - Eventually integrate state-aware feedback and optional controllable texture layers.
 
-These priorities are proposed engineering responses to the observations above, not claims that a particular architecture has already solved ASMR generation.
-
+These are experimental priorities, not claims that the architecture has already solved ASMR generation.
 
 ## 10. Optional learned recording-noise component (owner proposal)
 
 The owner explicitly rejects conventional denoising of real audio. The proposal is to manually curate genuine background-only excerpts (AC, static, hiss) while excluding breathing, quiet friction and other wanted activity, then learn a separate additive noise representation. At full noise gain the decoder should reconstruct the original mixture faithfully; a slider should scale only the learned nuisance component. A high-quality isolated-noise set is useful supervision but does not make separation identifiable from mixed recordings alone. A future controlled synthetic-addition experiment can constrain branch leakage without modifying the actual source corpus. Preserve the complete existing codec capacity and treat this as optional, after fidelity gates. No removal pipeline or branch has been implemented. The new review-reel helper is solely a curation aid; see [TRAINING.md](TRAINING.md#optional-manually-curated-noise-floor-examples-review-only).
+
+
+## 11. Native-rate findings and next research questions (December 2026)
+
+### Reconstruction has crossed an important perceptual threshold
+
+The full-corpus dual-rate deterministic codec (30.06M parameters, native
+48 kHz joint stereo) has now undergone approximately 204k cumulative
+reconstruction updates and a second decoder-only adversarial refinement.
+The owner describes the resulting reconstruction as nearly identical to
+the reference in most respects, very crisp and sharp, with subtle
+digital coloration resembling a slightly overdriven microphone and
+occasional more obvious localized defects. The owner's illustrative
+"98%" is a subjective listening analogy, not a measured percentage of
+information retained or a controlled transparency score. These reports
+do not establish performance across the entire corpus. The reviewer
+has inspected numeric reports, not directly listened to these private WAVs.
+
+A roughly 100 ms radio-like cutout/noise event has been noticed at a
+consistent point in a preview through multiple training stages. Its
+cause remains unidentified: encoder limitations, decoder optimization,
+recording characteristics and other localized failure modes are possible.
+Do not infer a particular physical source or a codec mechanism merely
+from the analogy. The current reconstruction stage is sufficiently
+convincing to investigate the prior without repeatedly changing codecs.
+
+Adversarial training reduced spectral and periodic-texture errors,
+but later iterations did not consistently improve SNR or waveform
+fine-structure agreement. The encoder was frozen. Improvements in
+plausible texture cannot guarantee recovery of lost information.
+The owner stopped the second refinement after hearing diminishing
+returns. More joint encoder-decoder training is a potential future
+fidelity investment; prolonged GAN training is not a universal cure.
+
+### Authentic static-like activity versus unwanted artifacts
+
+Newer source recordings reportedly have much higher microphone
+sensitivity and less spectral noise reduction; roughly a quarter
+of the expanded dataset consists of older, more processed recordings.
+These are owner estimates, not an independently labeled dataset analysis.
+In the more sensitive recordings the owner finds it hard to locate even
+five seconds of actual background-only sound: breathing, subtle
+handling and movement occur very frequently.
+
+A quiet-segment extraction experiment proved impractical as a reliable
+background-noise supervision source because breathing and other target
+sounds were usually present. Defer the optional learned noise slider
+until genuinely isolated examples can be obtained. No noise-removal
+pipeline should be introduced.
+
+The owner specifically rejects artifact heuristics based on short
+local acoustics: genuine capsule brushing, friction and turbulence can
+sound virtually identical to static. Context may make the difference.
+The proposed difficult-segment resampling strategy was shelved: it would
+not explicitly classify an error as noise, but systematically emphasizing
+high-error windows could change the effective distribution and overfocus
+unusual contacts, overloads or recording defects. Keep the ordinary
+random-window sampling distribution, preserve natural high-frequency
+variation and use paired source-referenced diagnostics rather than
+inventing correction targets. No artificial smoothing, density bonus,
+noise-floor injection, or diversity amplification.
+
+### Prior listening: restraint, eventfulness and fidelity
+
+On the first rank-corrected 48 kHz hierarchy (45 minutes), two five-minute
+seeds sounded recognizably like real acoustic activities but very
+unsharp. The owner heard fewer activities and apparent triggers than
+in the high-sensitivity originals. Some passages resembled casual
+nearby fiddling, knitting or texture picking, rather than sustained
+frontal personal attention. Speech seemed rare in one seed but appreciably
+more frequent in another. Air-conditioner-like noise was not obvious;
+the absence could reflect source variation or incomplete detail learning.
+The sample diversity and speech-rate observations are provisional.
+The owner preferred this restraint to the earlier 12 kHz model's hectic
+overlapping activity; do not treat maximum event density as the goal.
+
+With the improved refined codec and newly encoded latents, the second
+hierarchy after 45 minutes sounded clearer and more active but jumpier
+and still low quality. It continued to improve during the extended
+five-hour experiment. This shows neither that the old calmness has been
+lost permanently nor that the model has learned natural action density.
+Different codec representations, stochastic seeds and checkpoint maturity
+confound direct comparisons. Subtle breathing and texture becoming audible
+can raise perceived eventfulness without any new higher-level action.
+Compare multiple seeds and complete minutes at the same checkpoint and
+playback level. Distinguish natural sustained attention from disconnected
+motion, and calmness from underactivity.
+
+### Generative learnability is now a primary engineering problem
+
+A high-quality deterministic reconstruction representation is not
+automatically a convenient prior distribution. The 48 kHz model retains
+18,000 continuous scalar coordinates/s, versus 750 in the earlier
+12 kHz baseline. This 24-fold coordinate count increase is not a measured
+24-fold entropy or training-cost increase. The decoder has no obligation
+to arrange latents into a simple distribution; the prior must learn their
+dependencies. Conversely imposing strong KL regularization, arbitrary
+quantization or smoothing risks sacrificing the very microacoustic
+detail the project was designed to preserve. Maintain the existing
+reference codec and test any new representation separately.
+
+The working coarse-to-fine flow baseline uses a linear 64-dimensional PCA
+scaffold per 1.365-second block, explaining 26.5% of the fitted normalized
+training variance in the second 48 kHz experiment. Its conditional residual
+flow must model the rest. The remainder is not synonymous with noise or
+microtransients; it can contain behaviorally meaningful structure. The
+current packed-frame transformer does not explicitly exploit the slow/fast
+factorization already present in the codec.
+
+An earlier detail model had a provable output rank bottleneck: patch 4
+made the velocity output 1536-dimensional while the fixed linear head
+was fed by width 256. Training could not span arbitrary residual
+directions. Patch 1 and width 512 remove this particular restriction.
+This correction is distinct from the still-open question of distribution
+learnability. Do not interpret the earlier static-dominated sample as
+evidence against flow matching in general.
+
+### The transformer merger: joint global-local continuous prediction
+
+The implemented diffusion-free architecture factors the distribution of
+each packed block into slow and fast conditional likelihoods. Let H be the
+previous complete block history, s the slow vector and f_i the i-th of
+16 fast subframes:
+
+```text
+p(s, f_1, ..., f_16 | H) = p(s | H) × product_i p(f_i | H, s, f_<i)
+```
+
+The global causal transformer operates at 46.875 Hz on completed
+slow+fast blocks; the local causal transformer conditions on its state,
+the newly predicted slow vector and already emitted fast subframes.
+Both are optimized together, with continuous joint-index diagonal
+Gaussian mixture heads. This avoids discrete acoustic tokenization
+and iterative flow inference. It does not eliminate the need to sample
+750 local fast steps per second, and a finite diagonal mixture might
+insufficiently represent tightly coupled latent coordinates. Teacher-forced
+likelihood alone cannot prove stable free-running generation.
+The original small diagnostic found history more informative than
+the slow vector alone for fast prediction; it used a small corpus and
+an imperfect codec, not the present production representation.
+
+The hybrid causal event planner + conditional flow renderer is a
+separate implemented experiment. The joint global-local transformer
+does not currently contain an explicit learned 3–100 s or minutes-scale
+planner. The multiscale architecture most relevant to the ASMR hypothesis
+would learn such an additional level, but implicit long-context prediction
+may already be sufficient. Do not force labeled triggers or a fixed six-step
+program. Evaluate the simpler global-local factorization first on the
+frozen full corpus, then increase context or explore a learned third
+timescale if warranted.
+
+### Transferable ideas and audiovisual comparison
+
+Modern audiovisual generators illustrate why inferring physical causes
+from audio alone may be harder than predicting acoustic consequences
+when a scene representation is available. A future experiment could
+learn predictive event abstractions with synchronized video during
+training, then train an audio-only prior to generate those abstractions
+without video at inference. This is a proposed multimodal teacher /
+audio-only student direction, not an implemented feature, an assertion
+that video is necessary, or permission to introduce generic pretrained
+sound-generation weights. Short visually convincing audiovisual clips
+do not establish multi-minute binaural fidelity or ASMR efficacy.
+
+The transferable architectural idea is joint modeling at different
+temporal and abstraction scales, not a claim to have invented
+convolutions, flow matching, hierarchical transformers or mixture
+density prediction. Plausible behavior learned without labels would be
+interesting evidence of structure learning, but realistic sound alone
+does not establish causal understanding or general intelligence.
+
+### Decision rule for the next expensive run
+
+Finish or preserve the five-hour flow baseline. It was still improving
+at 180k updates; no demonstrated asymptote or quality guarantee.
+Before committing days of GPU time, compare the implemented multirate
+prior on exactly the same frozen codec and corpus, with a bounded
+pilot and measured compute. Start with short-context acoustic
+generation, then assess a longer context separately. Compare raw
+likelihood only within the same representation/model objective; use
+matched listening, reference-relative event/spatial/temporal
+statistics, conditional diagnostics and wall-clock costs across
+architectures. Do not alter the current codec or artificially adjust
+event density just because one seed is too quiet or too jumpy.
+
+See [TRAINING.md](TRAINING.md#native-48-khz-current-workflow-december-2026)
+for commands, [RESEARCH-HISTORY.md](RESEARCH-HISTORY.md) for the dated
+numerical record. The only established near-term target is a faithful
+generative representation of real ASMR audio; actual listener response
+still requires separate evaluation.
