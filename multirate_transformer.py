@@ -262,6 +262,7 @@ def score(model,z):
 
 def train(a):
     import asmr
+    from training_report import auto_publish
     torch.manual_seed(a.seed)
     torch.set_float32_matmul_precision("high")
     ae,ck,codec_hash,diagnostic=load_frozen(a.codec,a.device)
@@ -340,6 +341,7 @@ def train(a):
                 optimizer=opt.state_dict(),settings=settings,rng=rng.getstate(),window_rng=window_rng.getstate(),
                 reports=reports,elapsed_seconds=report["elapsed_seconds"]))
             print(report,flush=True)
+            auto_publish()
     if asmr.file_hash(a.codec)!=codec_hash:raise RuntimeError("Codec changed during experiment")
     if not a.latent_cache and a.preview_seconds>0:
         ae,_,_,_=load_frozen(a.codec,a.device)
@@ -355,6 +357,7 @@ def train(a):
                 if label=="slow-only-zero-fast":z[...,model.slow_dim:]=0
                 y=ae.decode(z.transpose(1,2).contiguous(),noise=False)[0].T.cpu().numpy()
                 asmr.write_audio(out/(label+".wav"),y)
+    auto_publish(force=True)
 
 
 def generate(a):
