@@ -903,3 +903,65 @@ Resume with identical arguments and `--resume`; the time budget is
 additional. Do not extend to long-context/multi-day training until
 short clips and real-slow conditional rendering demonstrate useful
 fidelity. Syntax checked remotely; full CUDA and perceptual tests pending.
+
+
+### Fresh progressive codec (December 2026)
+
+The previous parallel dual-rate codec reconstructed well but did not
+enforce a standalone structural representation. Both streams could
+carry essential acoustic content, making priors expensive and difficult
+to train. The new codec begins from **random weights**; no old checkpoint
+is used. It reuses only tested low-level PQMF/convolution and fidelity
+loss building blocks.
+
+```sh
+python -m unittest discover -s tests -p test_progressive_codec.py
+python progressive_codec.py base pcm48 runs/progressive48-base.pt --minutes 120 --every 2000
+```
+
+The standalone native-rate core has hop 512, 64 latent coordinates,
+93.75 frames/s, 6000 coordinates/s, width 96. No enhancement modules
+exist during base training. Its signed linear stereo subband synthesis
+does not use the old final tanh or independent waveform noise path.
+All existing fidelity-v3 reconstruction terms remain in use. A modest
+fixed-variance latent noise channel (sigma up to .08, mixed clean
+examples, 10000-update ramp) and .002 times half the latent mean square
+encourage bounded, robust latents. These are initial experimental
+regularization values, not a calibrated bitrate or entropy guarantee.
+The validation panel measures clean and perturbed reconstructions.
+
+Do not add the fast branch until core audio is independently convincing
+and a small prior probe establishes useful learnability. Resume base with
+the same arguments plus `--resume`; minutes are additional. The three
+held-out preview folders contain reference, step and perturbed WAVs.
+Telemetry is opt-in and numeric only, as before.
+
+When the base is accepted, use a separate frozen source checkpoint:
+
+```sh
+cp -n runs/progressive48-base.pt runs/progressive48-base-frozen.pt
+python progressive_codec.py enhance pcm48 runs/progressive48-full.pt --base runs/progressive48-base-frozen.pt --minutes 120 --every 2000
+```
+
+The base remains bitwise unchanged in the enhancement checkpoint. The
+new encoder sees x minus the exact core reconstruction, with slow
+conditioning. Default fast stride 64, 8 coordinates at 750 Hz (6000/s);
+`--fast-dim` may be increased in a new fork if necessary, not during
+resume. Fast codes modify decoder features at all five synthesis
+resolutions, including the earliest structural features; subsequent
+frozen synthesis blocks propagate these corrections. The final output
+is not a sum of independently synthesized waveforms. A zero fast
+stream is an exact identity in the correction modules. No fixed
+frequency split, clipping, waveform smoothing or noise suppression is
+introduced. The enhancement phase optimizes full-band fidelity with
+only enhancement parameters trainable, verifies core identity at every
+checkpoint, and retains the core-only output for comparison.
+
+The standard `asmr.py prepare ... --codec ... --diagnostic-codec`
+cache path can load progressive checkpoints. The core-only model can
+be tested using the ordinary DiT prior; the enhanced model can use
+the native multirate flow with its automatically detected geometry.
+Old priors are not compatible with the new latents. Legacy adversarial
+refinement is not yet adapted to this decoder; do not invoke it.
+This is a new architecture and training schedule, not a measured
+quality improvement yet.
