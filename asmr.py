@@ -57,6 +57,9 @@ def file_hash(path):
 
 
 def build_codec(config):
+    if config.get("architecture")=="progressive":
+        from progressive_codec import ProgressiveCodec
+        return ProgressiveCodec(**config)
     return HQCodec(**config) if config.get("architecture")=="hq" else Codec(**config)
 
 
@@ -1337,7 +1340,7 @@ def prior_architecture(a,m):
         architecture=ck["config"].get("architecture","legacy")
     if architecture is None:
         print("Legacy cache has no codec architecture metadata; defaulting to legacy. Pass --prior-arch dit or the exact --codec for HQ.",flush=True)
-    return "dit" if architecture=="hq" else "legacy"
+    return "dit" if architecture in ("hq","progressive") else "legacy"
 
 
 def history_cohort(cache,rows,n,seed,per_source=1):
