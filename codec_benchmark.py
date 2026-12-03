@@ -145,7 +145,7 @@ def main():
             y=asmr.decode_blocks(ae,z,3)
             ref=x.T[margin:margin+length];rec=y[margin:margin+length]
             diag=diagnose_pair(ref,rec,48000,ae.hop)["summary"]
-            metrics=dict(audio_metrics(ref,rec,48000),
+            metrics=dict({k:v for k,v in audio_metrics(ref,rec,48000).items() if isinstance(v,(int,float))},
                          fine_structure_correlation=diag["fine_structure_correlation"],
                          excess_grid_modulation_db=diag["excess_grid_modulation_db"])
             # Probe errors in *standardized* coordinates, so encoder scale
@@ -155,7 +155,7 @@ def main():
             noisy=z+.1*std*rng_noise.standard_normal(z.shape,dtype=np.float32)
             yy=asmr.decode_blocks(ae,noisy,3)[margin:margin+length]
             metrics["relative_noise_snr_db"]=ratio(np.mean(ref**2),np.mean((ref-yy)**2))
-            metrics["relative_noise_penalty_db"]=metrics["snr_db"]-metrics["relative_noise_snr_db"]
+            metrics["relative_noise_penalty_db"]=ratio(np.mean((ref-yy)**2),np.mean((ref-rec)**2))
             entry={"metrics":metrics,"bands":band_metrics(ref,rec),"transients":transients(ref,rec)}
             rows.append(entry)
             print(f"{Path(path).stem} {step} clip {i+1}/{a.clips}: SNR={metrics['snr_db']:.2f}dB",flush=True)
