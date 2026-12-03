@@ -1039,10 +1039,19 @@ def refine_codec(a):
     val_set=Windows(a.cache,va,n,a.seed+2)
     fixed=val_set.batch(min(a.batch,4)).transpose(1,2).contiguous().to(a.device)
     ae.requires_grad_(False)
-    ae.decoder.requires_grad_(True)
-    if deterministic:
-        ae.decoder.noise.requires_grad_(False)
-        if ae.decoder.noise_long is not None:ae.decoder.noise_long.requires_grad_(False)
+    progressive=source["config"].get("architecture")=="progressive"
+    if progressive:
+        if not deterministic or ae.transient_dim:
+            raise ValueError("Progressive refinement currently supports standalone base only")
+        for module in (ae.stem,ae.stages,ae.wave):module.requires_grad_(True)
+        # Legacy codec audit assumes ae.decoder and a learned posterior.
+        a.audit_previews=False
+    else:
+        ae.decoder.requires_grad_(True)
+        if deterministic:
+            ae.decoder.noise.requires_grad_(False)
+            if ae.decoder.noise_long is not None:ae.decoder.noise_long.requires_grad_(False)
+    latent_noise=float(source.get("progressive_settings",{}).get("noise",0.)) if progressive else 0.
     fidelity=getattr(ae,"fidelity",False)
     if a.critic_width is None:a.critic_width=96 if fidelity else 16
     if a.adv_weight is None:a.adv_weight=1. if fidelity else .1
@@ -1051,12 +1060,13 @@ def refine_codec(a):
     if a.discriminator_every is None:a.discriminator_every=4 if fidelity else (2 if hq else 1)
     print(f"Critics: {sum(p.numel() for p in critic.parameters()):,} parameters; D every {a.discriminator_every} steps",flush=True)
     lossfn=build_loss(ae)
-    opt_g=torch.optim.AdamW([p for p in ae.decoder.parameters() if p.requires_grad],lr=a.lr,betas=(.8,.99))
+    opt_g=torch.optim.AdamW([p for p in ae.parameters() if p.requires_grad],lr=a.lr,betas=(.8,.99))
     opt_d=torch.optim.AdamW(critic.parameters(),lr=a.lr,betas=(.8,.99))
     settings=dict(crop=n,batch=a.batch,seed=a.seed,critic_width=a.critic_width,lr=a.lr,
                   adv_weight=a.adv_weight,fm_weight=a.fm_weight,warmup=a.warmup)
     if hq or a.discriminator_every!=1:settings["discriminator_every"]=a.discriminator_every
     if deterministic:settings.update(deterministic=True,phase_weight=phase_weight,grid_weight=grid_weight)
+    if progressive:settings["latent_noise"]=latent_noise
     step=0
     if a.resume:
         ck=torch.load(a.checkpoint,map_location=a.device,weights_only=True)
@@ -1093,7 +1103,7 @@ def refine_codec(a):
             # FP32 by default for this experimental adversarial phase.
             if hq:x,_=augment_stereo(x,x)
             stats=refine_update(ae,critic,x,opt_g,opt_d,lossfn,a.adv_weight,a.fm_weight,step>=a.warmup,
-                                step<a.warmup or (step-a.warmup)%a.discriminator_every==0,decode_noise=False if deterministic else None,phase_weight=phase_weight,grid_weight=grid_weight)
+                                step<a.warmup or (step-a.warmup)%a.discriminator_every==0,decode_noise=False if deterministic else None,phase_weight=phase_weight,grid_weight=grid_weight,latent_noise=latent_noise)
             step+=1
             eta=progress.report(step,a.every,last_save)
             if step==initial+1 or step%a.log_every==0 or eta is not None:
