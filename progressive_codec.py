@@ -3,7 +3,7 @@
 No pretrained weights or waveform-noise generator. The enhancement encoder
 sees a reconstruction residual, not an independent copy of the input.
 The enhancement decoder modifies the shared synthesis features before output,
-rather than adding a second independently synthesized waveform.
+with an optional independent direct residual waveform path.
 """
 import argparse
 import math
@@ -52,6 +52,30 @@ class FeatureCorrection(nn.Module):
         return h + h*scale.tanh() + shift
 
 
+class DirectCorrection(nn.Module):
+    """Signed, overlapping waveform correction with a zero-code identity.
+    
+    Slow conditioning modulates fast-derived features, never creates a
+    standalone output. No PQMF synthesis bottleneck, clipping, or noise.
+    """
+    def __init__(self, slow_dim, fast_dim, factor, stride, width=128):
+        super().__init__()
+        self.factor=factor
+        self.input=nn.Conv1d(fast_dim,width,3,padding=1,bias=False)
+        self.guide=nn.Conv1d(slow_dim,width,1)
+        self.blocks=nn.ModuleList(nn.Sequential(
+            nn.LeakyReLU(.2),nn.Conv1d(width,width,3,padding=d,dilation=d,bias=False),
+            nn.LeakyReLU(.2),nn.Conv1d(width,width,1,bias=False)) for d in (1,2,4,8))
+        self.wave=nn.ConvTranspose1d(width,2,2*stride,stride=stride,padding=stride//2,bias=False)
+        nn.init.zeros_(self.wave.weight)
+
+    def forward(self,slow,fast):
+        h=self.input(fast)
+        h=h*(1.+self.guide(slow).repeat_interleave(self.factor,dim=-1).tanh())
+        for block in self.blocks:h=h+block(h)
+        return self.wave(F.leaky_relu(h,.2)).float()
+
+
 class ProgressiveCodec(HQCodec):
     """Compatible with the existing cache API; deliberately new weights/model.
 
@@ -60,12 +84,15 @@ class ProgressiveCodec(HQCodec):
     by default. Both retain native-rate stereo waveform synthesis.
     """
     def __init__(self, sr=48000, width=96, dim=64, transient_dim=0,
-                 transient_stride=64, architecture="progressive"):
+                 transient_stride=64, architecture="progressive", hybrid=False):
         nn.Module.__init__(self)
         if sr!=48000 or architecture!="progressive" or transient_stride!=64:
             raise ValueError("Progressive codec requires native 48 kHz and stride 64")
         if width<8 or dim<1 or transient_dim<0:
             raise ValueError("Invalid codec geometry")
+        if hybrid and transient_dim!=16:raise ValueError("Hybrid requires 16 fast coordinates")
+        self.hybrid=hybrid
+        self.feature_dim=8 if hybrid else transient_dim
         self.sr,self.base_dim,self.transient_dim=sr,dim,transient_dim
         self.transient_stride=transient_stride
         self.ratios=[4,2,2,2]
@@ -78,6 +105,7 @@ class ProgressiveCodec(HQCodec):
         self.stochastic_scale=0.
         self.config=dict(architecture=architecture,sr=sr,width=width,dim=dim,
                          transient_dim=transient_dim,transient_stride=transient_stride)
+        if hybrid:self.config["hybrid"]=True
         self.pqmf=PQMF()
         dilations=[[1,3,9],[1,3,9],[1,3,9],[1,3]]
         c=width
@@ -117,10 +145,11 @@ class ProgressiveCodec(HQCodec):
             self.residual_encoder=nn.Sequential(DilatedResidual(hidden,1),DilatedResidual(hidden,2),
                                                  DilatedResidual(hidden,4),nn.LeakyReLU(.2),
                                                  nn.Conv1d(hidden,transient_dim,1))
-            self.fast_mix=nn.Sequential(nn.Conv1d(transient_dim,transient_dim,3,padding=1,bias=False),
-                                        nn.SiLU(),nn.Conv1d(transient_dim,transient_dim,3,padding=1,bias=False))
-            self.corrections=nn.ModuleList(FeatureCorrection(transient_dim,c,self.factor,r)
+            self.fast_mix=nn.Sequential(nn.Conv1d(self.feature_dim,self.feature_dim,3,padding=1,bias=False),
+                                        nn.SiLU(),nn.Conv1d(self.feature_dim,self.feature_dim,3,padding=1,bias=False))
+            self.corrections=nn.ModuleList(FeatureCorrection(self.feature_dim,c,self.factor,r)
                                            for c,r in zip(channels,rates))
+            if hybrid:self.residual_direct=DirectCorrection(dim,transient_dim,self.factor,transient_stride)
             with torch.no_grad():
                 self.residual_encoder[-1].weight.mul_(.1)
                 self.residual_encoder[-1].bias.zero_()
@@ -132,13 +161,16 @@ class ProgressiveCodec(HQCodec):
 
     def _synthesize(self,slow,fast=None):
         h=self.stem(slow)
+        direct=self.residual_direct(slow,fast) if fast is not None and self.hybrid else None
         if fast is not None:
+            fast=fast[:,:self.feature_dim]
             fast=fast+self.fast_mix(fast)
             h=self.corrections[0](h,fast)
         for i,stage in enumerate(self.stages):
             h=stage(h)
             if fast is not None:h=self.corrections[i+1](h,fast)
-        return self.pqmf.inverse(self.wave(F.leaky_relu(h,.2)).float()).float()
+        y=self.pqmf.inverse(self.wave(F.leaky_relu(h,.2)).float()).float()
+        return y if direct is None else y+direct
 
     def decode_base(self,slow):
         if slow.ndim!=3 or slow.shape[1]!=self.base_dim:
@@ -204,6 +236,26 @@ class ProgressiveCodec(HQCodec):
             raise ValueError(f"Core state mismatch: {missing}, {unexpected}")
         return self.freeze_core()
 
+    def import_enhancement(self,state):
+        """Exact feature-branch migration; keep first eight channels intact."""
+        if not self.hybrid:raise ValueError("Expected hybrid codec")
+        current=self.state_dict()
+        head=("residual_encoder.4.weight","residual_encoder.4.bias")
+        # Sequential head index is 4 (three residual blocks + activation).
+        for k,v in state.items():
+            if k not in current:raise ValueError("Unexpected old key "+k)
+            if k in head:
+                if current[k].shape[0]!=16 or v.shape[0]!=8:
+                    raise ValueError("Expected 8-to-16 enhancement migration")
+                current[k][:8].copy_(v)
+            else:
+                if current[k].shape!=v.shape:raise ValueError("Shape mismatch "+k)
+                current[k].copy_(v)
+        if any(k not in state and not k.startswith("residual_direct.") for k in current):
+            raise ValueError("Missing original enhancement state")
+        self.load_state_dict(current)
+        return self.freeze_core()
+
 
 def perturb(z,scale,generator=None,clean_mix=False):
     if not scale:return z
@@ -243,6 +295,7 @@ def train(a):
             raise ValueError("Requires a trained standalone progressive base on this exact cache")
         if asmr.file_hash(a.base)!=parent:raise ValueError("Base checkpoint changed while loading")
         config=dict(base_ck["config"],transient_dim=a.fast_dim)
+        if a.hybrid:config["hybrid"]=True
     else:
         config=dict(architecture="progressive",sr=48000,width=a.width,dim=a.dim,
                     transient_dim=0,transient_stride=64)
@@ -252,6 +305,15 @@ def train(a):
         holdout=set(base_ck["holdout"])
         del base_ck
     else:holdout=None
+    init_hash=None
+    if enhance and a.init_enhancement:
+        if not a.hybrid or a.resume:raise ValueError("New hybrid fork requires --hybrid; do not reinitialize on resume")
+        if Path(a.init_enhancement).resolve()==Path(a.checkpoint).resolve():raise ValueError("Use separate hybrid output")
+        init_hash=asmr.file_hash(a.init_enhancement)
+        init=torch.load(a.init_enhancement,map_location="cpu",weights_only=True)
+        if (init.get("parent_hash")!=parent or init.get("cache")!=fingerprint or init.get("config",{}).get("transient_dim")!=8 or init["config"].get("hybrid") or set(init["holdout"])!=holdout or asmr.file_hash(a.init_enhancement)!=init_hash):
+            raise ValueError("Requires the matching eight-channel enhancement checkpoint")
+        ae.import_enhancement(init["model"]);del init
     asmr.geometry(ae.sr,ae.hop,ae.dim)
     n=math.ceil(a.seconds*ae.sr/ae.hop)*ae.hop
     if n<2*ae.valid_margin+ae.sr//4:
@@ -269,12 +331,14 @@ def train(a):
     settings=dict(stage=a.command,config=config,cache=fingerprint,parent=parent,crop=n,
                   batch=a.batch,seed=a.seed,lr=a.lr,noise=a.latent_noise,
                   rate_weight=a.rate_weight,warmup=a.robust_warmup,val_clips=a.val_clips)
+    if enhance and a.hybrid:settings.update(phase_weight=a.phase_weight)
     step=0;elapsed_before=0.
     if a.resume:
         ck=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
         if ck.get("progressive_settings")!=settings or ck.get("holdout")!=holdout:
             raise ValueError("Resume requires identical architecture, source checkpoint, cache and objective")
         ae.load_state_dict(ck["model"]);opt.load_state_dict(ck["optimizer"])
+        init_hash=ck.get("init_enhancement_hash")
         step=ck["step"];elapsed_before=ck["elapsed_seconds"]
         windows.rng.setstate(ck["rng"]);torch.set_rng_state(ck["torch_rng"])
         if a.device.startswith("cuda"):torch.cuda.set_rng_state(ck["cuda_rng"],a.device)
@@ -306,7 +370,7 @@ def train(a):
             holdout=holdout,step=step,model=ae.state_dict(),optimizer=opt.state_dict(),rng=windows.rng.getstate(),
             torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state(a.device) if a.device.startswith("cuda") else None,
             structure_only=True,stochastic_scale=0.,progressive_settings=settings,parent_hash=parent,
-            elapsed_seconds=elapsed_before+time.monotonic()-start))
+            init_enhancement_hash=init_hash,elapsed_seconds=elapsed_before+time.monotonic()-start))
 
     @torch.inference_mode()
     def validate(preview):
@@ -378,6 +442,11 @@ def train(a):
                 # entropy rate. No clipping, quantization or audio denoising.
                 rate=.5*code.float().square().mean()
                 loss=recon+a.rate_weight*rate
+                if enhance and a.hybrid and a.phase_weight:
+                    target=lossfn.crop(x.float());pred=lossfn.crop(y.float())
+                    def rel_mse(u,v):return ((u-v).square().mean((1,2))/u.square().mean((1,2)).detach().clamp_min(1e-8)).mean()
+                    phase=.5*(rel_mse(target,pred)+rel_mse(target.diff(dim=-1),pred.diff(dim=-1)))
+                    loss=loss+a.phase_weight*phase
             if not torch.isfinite(loss):raise RuntimeError("Nonfinite progressive codec loss")
             loss.backward();grad=nn.utils.clip_grad_norm_(params,5.,error_if_nonfinite=True)
             opt.step();step+=1
@@ -407,6 +476,9 @@ def main():
     enh=sub.add_parser("enhance")
     enh.add_argument("--base",required=True)
     enh.add_argument("--fast-dim",type=asmr.integer,default=8)
+    enh.add_argument("--hybrid",action="store_true")
+    enh.add_argument("--init-enhancement")
+    enh.add_argument("--phase-weight",type=float,default=1.)
     for q in (base,enh):
         q.add_argument("cache");q.add_argument("checkpoint")
         q.add_argument("--minutes",type=asmr.positive);q.add_argument("--steps",type=asmr.integer)
@@ -424,6 +496,7 @@ def main():
     if a.minutes is None and a.steps is None:p.error("Set a time or step budget")
     if any(not math.isfinite(v) or v<0 for v in (a.latent_noise,a.rate_weight)):
         p.error("Latent noise and rate weight must be finite nonnegative")
+    if a.command=="enhance" and (not math.isfinite(a.phase_weight) or a.phase_weight<0):p.error("Phase weight must be finite nonnegative")
     if a.device.startswith("cuda") and not torch.cuda.is_available():p.error("CUDA unavailable")
     train(a)
 
