@@ -49,16 +49,19 @@ def generator_losses(real,fake,relative=False,fidelity=False):
            for (_,rs),(_,fs) in zip(real,fake))/len(real)
     return adv,fm
 
-def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_generator=True,update_discriminator=True,decode_noise=None,phase_weight=0.,grid_weight=0.):
+def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_generator=True,update_discriminator=True,decode_noise=None,phase_weight=0.,grid_weight=0.,latent_noise=0.):
     # Use the exact representation cached by prepare (posterior mean).
     ae.eval()
     with torch.no_grad(): z=ae.encode(x)
+    if latent_noise:
+        from progressive_codec import perturb
+        z=perturb(z,latent_noise,clean_mix=True)
     hq=isinstance(critic,HQCritic)
     crop=lossfn.crop if hq else lambda v:v
     target=crop(x)
     def decode():
         return ae.decode(z) if decode_noise is None else ae.decode(z,noise=decode_noise)
-    ae.decoder.train()
+    if hasattr(ae,"decoder"):ae.decoder.train()
     dloss=None
     if update_discriminator:
         critic.requires_grad_(True)
@@ -72,7 +75,7 @@ def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_gen
     if not update_generator: return dict(discriminator=dloss.item())
     critic.requires_grad_(False)
     opt_g.zero_grad(set_to_none=True)
-    ae.decoder.train()
+    if hasattr(ae,"decoder"):ae.decoder.train()
     try:
         if grid_weight:
             y,slow=ae.decode(z,noise=False,return_slow=True)
@@ -99,7 +102,7 @@ def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_gen
             loss=loss+.5*grid_weight*(grid_slow+grid_full)
         if not torch.isfinite(loss): raise RuntimeError("Nonfinite refinement loss")
         loss.backward()
-        nn.utils.clip_grad_norm_(ae.decoder.parameters(),5,error_if_nonfinite=True)
+        nn.utils.clip_grad_norm_([p for group in opt_g.param_groups for p in group["params"]],5,error_if_nonfinite=True)
         opt_g.step()
     finally: critic.requires_grad_(True)
     result=dict(loss=loss.item(),recon=recon.item(),adversarial=adv.item(),feature_matching=fm.item())
