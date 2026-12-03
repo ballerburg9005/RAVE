@@ -55,4 +55,20 @@ class TestProgressiveCodec(unittest.TestCase):
             torch.testing.assert_close(m(h,torch.zeros_like(fast)),h,rtol=0,atol=0)
             self.assertFalse(torch.equal(m(h,fast),h))
 
+    def test_adversarial_base_update(self):
+        from refinement import MultiScaleCritic, refine_update
+        ae=self.core
+        ae.requires_grad_(False)
+        for m in (ae.stem,ae.stages,ae.wave):m.requires_grad_(True)
+        before={k:v.detach().clone() for k,v in ae.encoder.state_dict().items()}
+        wave=ae.wave.parametrizations.weight.original0.detach().clone()
+        critic=MultiScaleCritic(width=4,scales=1)
+        g=torch.optim.AdamW([p for p in ae.parameters() if p.requires_grad],lr=1e-4)
+        d=torch.optim.AdamW(critic.parameters(),lr=1e-4)
+        stats=refine_update(ae,critic,self.x,g,d,torch.nn.MSELoss(),1.,10.,decode_noise=False,latent_noise=.08)
+        self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in stats.values()))
+        self.assertFalse(torch.equal(wave,ae.wave.parametrizations.weight.original0))
+        for k,v in ae.encoder.state_dict().items():
+            torch.testing.assert_close(v,before[k],rtol=0,atol=0)
+
 if __name__=="__main__":unittest.main()
