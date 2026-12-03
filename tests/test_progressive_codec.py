@@ -71,4 +71,27 @@ class TestProgressiveCodec(unittest.TestCase):
         for k,v in ae.encoder.state_dict().items():
             torch.testing.assert_close(v,before[k],rtol=0,atol=0)
 
+    def test_hybrid_migration_and_direct_update(self):
+        old=ProgressiveCodec(width=8,dim=4,transient_dim=8)
+        old.import_core(self.core.state_dict())
+        with torch.no_grad():
+            for m in old.corrections:m.map.weight.normal_(std=.001)
+        hybrid=ProgressiveCodec(width=8,dim=4,transient_dim=16,hybrid=True)
+        hybrid.import_enhancement(old.state_dict())
+        slow=old.encode_base(self.x).detach()
+        fast=torch.randn(1,8,self.x.shape[-1]//64)
+        expanded=torch.cat((fast,torch.randn_like(fast)),1)
+        z=torch.cat((slow,hybrid.pack_fast(expanded)),1)
+        ref=old.decode(torch.cat((slow,old.pack_fast(fast)),1)).detach()
+        torch.testing.assert_close(hybrid.decode(z),ref,rtol=0,atol=0)
+        zero=torch.cat((slow,torch.zeros_like(z[:,4:])),1)
+        torch.testing.assert_close(hybrid.decode(zero),hybrid.decode_base(slow),rtol=0,atol=0)
+        opt=torch.optim.AdamW([p for p in hybrid.parameters() if p.requires_grad],lr=.001)
+        y=hybrid.decode(hybrid.encode(self.x))
+        (y-self.x).square().mean().backward();opt.step()
+        self.assertGreater(float(hybrid.residual_direct.wave.weight.abs().sum()),0.)
+        torch.testing.assert_close(hybrid.decode(zero),hybrid.decode_base(slow),rtol=0,atol=0)
+        for k,v in self.core.state_dict().items():
+            torch.testing.assert_close(hybrid.state_dict()[k],v,rtol=0,atol=0)
+
 if __name__=="__main__":unittest.main()
