@@ -257,9 +257,35 @@ class ProgressiveCodec(HQCodec):
         return self.freeze_core()
 
 
-def perturb(z,scale,generator=None,clean_mix=False):
+def scheduled_lr(step, peak, horizon, warmup=2000, hold_fraction=.25, floor=.2):
+    """Absolute-step schedule: warmup, long peak plateau, smooth decay.
+    A nonzero floor allows an extended run without a restart.
+    """
+    if horizon<=warmup:raise ValueError("Schedule horizon must exceed LR warmup")
+    if step<warmup:return peak*max(.01,(step+1)/warmup)
+    hold=max(warmup,int(horizon*hold_fraction))
+    t=min(1.,max(0.,(step-hold)/max(1,horizon-hold)))
+    return peak*(floor+(1-floor)*.5*(1+math.cos(math.pi*t)))
+
+
+def phase_distance(x,y,lossfn):
+    # Per-ear normalization, with the derivative term preserving upper-band
+    # timing rather than merely rewarding a matching magnitude spectrum.
+    x,y=lossfn.crop(x.float()),lossfn.crop(y.float())
+    def relative(u,v):
+        return ((u-v).square().mean((1,2))/u.square().mean((1,2)).detach().clamp_min(1e-8)).mean()
+    return .5*(relative(x,y)+relative(x.diff(dim=-1),y.diff(dim=-1)))
+
+
+def perturb(z,scale,generator=None,clean_mix=False,relative=False):
     if not scale:return z
     noise=torch.randn(z.shape,device=z.device,dtype=z.dtype,generator=generator)
+    if relative:
+        # Scale-equivariant noise: amplitude inflation does not reduce the
+        # effective perturbation. No normalization of individual inference
+        # latents and no dependence on another recording at inference.
+        sigma=z.detach().float().std(dim=(0,2),unbiased=False,keepdim=True).clamp_min(.05)
+        noise=noise*sigma
     if clean_mix:
         # Half of examples remain exact; the rest see a continuum up to sigma.
         b=z.shape[0]
@@ -321,6 +347,13 @@ def train(a):
     tr,va=asmr.split_entries(m["entries"],n,a.seed,holdout)
     holdout=sorted({v["source"] for v in va})
     windows=asmr.Windows(a.cache,tr,n,a.seed+1)
+    if a.long_run:
+        # Half duration-weighted, half recording-balanced. Preserve every
+        # original waveform; avoid an extended session dominating training.
+        totals={}
+        for row,w in zip(tr,windows.weights):totals[row["source"]]=totals.get(row["source"],0)+w
+        total=sum(windows.weights)
+        windows.weights=[.5*w/total+.5*w/(len(totals)*totals[row["source"]]) for row,w in zip(tr,windows.weights)]
     # Fixed recording-balanced panel, not cherry-picked high-frequency events.
     cohort,_=asmr.history_cohort(a.cache,va,n,a.seed+91)
     fixed=cohort[:min(a.val_clips,len(cohort))].transpose(1,2).contiguous().to(a.device)
@@ -332,6 +365,10 @@ def train(a):
                   batch=a.batch,seed=a.seed,lr=a.lr,noise=a.latent_noise,
                   rate_weight=a.rate_weight,warmup=a.robust_warmup,val_clips=a.val_clips)
     if enhance and a.hybrid:settings.update(phase_weight=a.phase_weight)
+    if a.long_run:
+        settings.update(long_run=True,schedule_steps=a.schedule_steps,lr_warmup=a.lr_warmup,
+                        phase_weight=a.phase_weight,phase_warmup=20000,relative_noise=True,
+                        sampling="half-recording-balanced",lr_floor=.2,lr_hold=.25)
     step=0;elapsed_before=0.
     if a.resume:
         ck=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
@@ -375,7 +412,7 @@ def train(a):
     @torch.inference_mode()
     def validate(preview):
         ae.eval()
-        vals=[];base_vals=[];robust_vals=[];rms=[]
+        vals=[];base_vals=[];robust_vals=[];rms=[];phase_vals=[]
         rng=torch.Generator(device=a.device).manual_seed(a.seed+1000)
         for i,x in enumerate(fixed):
             x=x[None]
@@ -385,14 +422,15 @@ def train(a):
                 code=ae.encode_residual(x-base,slow)
                 z=torch.cat((slow,ae.pack_fast(code)),1)
                 y=ae.decode(z)
-                noisy=ae.decode(torch.cat((slow,ae.pack_fast(perturb(code,a.latent_noise,rng))),1))
+                noisy=ae.decode(torch.cat((slow,ae.pack_fast(perturb(code,a.latent_noise,rng,relative=a.long_run))),1))
             else:
                 code=slow;y=base
-                noisy=ae.decode_base(perturb(slow,a.latent_noise,rng))
+                noisy=ae.decode_base(perturb(slow,a.latent_noise,rng,relative=a.long_run))
             vals.append(float(lossfn(x,y)))
             base_vals.append(float(lossfn(x,base)) if enhance else vals[-1])
             robust_vals.append(float(lossfn(x,noisy)))
             rms.append(float(code.square().mean().sqrt()))
+            if a.long_run:phase_vals.append(float(phase_distance(x,y,lossfn)))
             if preview and i<3:
                 folder=out/f"clip-{i+1:02d}"
                 def audio(v):return lossfn.crop(v)[0].T.cpu().numpy()
@@ -411,17 +449,20 @@ def train(a):
         report=dict(step=step,val=sum(vals)/len(vals),base_val=sum(base_vals)/len(base_vals),
                     robust_val=sum(robust_vals)/len(robust_vals),latent_rms=sum(rms)/len(rms),
                     elapsed_seconds=elapsed_before+time.monotonic()-start)
+        if phase_vals:report["phase_val"]=sum(phase_vals)/len(phase_vals)
         asmr.append_log(a.checkpoint,report)
         monitor.scalars(step,**{"validation/"+k:v for k,v in report.items() if k!="step"})
         print(report,flush=True)
 
     try:
-        last_validated=-1
+        last_validated=-1;last_validation=start
         while asmr.training_active(a,step,start,stop):
             ae.train()
             x=windows.batch(a.batch).transpose(1,2).contiguous().to(a.device)
             opt.zero_grad(set_to_none=True)
             scale=a.latent_noise*min(1.,(step+1)/max(1,a.robust_warmup))
+            lr=scheduled_lr(step,a.lr,a.schedule_steps,a.lr_warmup) if a.long_run else a.lr
+            for group in opt.param_groups:group["lr"]=lr
             # Exact deterministic base used as residual target. The core
             # is frozen in enhancement training; never let it offload.
             if enhance:
@@ -431,31 +472,40 @@ def train(a):
             with torch.autocast(device_type=x.device.type,dtype=torch.bfloat16,enabled=bf16):
                 if enhance:
                     code=ae.encode_residual(x-base,slow)
-                    z=torch.cat((slow,ae.pack_fast(perturb(code,scale,clean_mix=True))),1)
+                    z=torch.cat((slow,ae.pack_fast(perturb(code,scale,clean_mix=True,relative=a.long_run))),1)
                     y=ae.decode(z)
                 else:
                     code=ae.encode_base(x)
-                    y=ae.decode_base(perturb(code,scale,clean_mix=True))
+                    y=ae.decode_base(perturb(code,scale,clean_mix=True,relative=a.long_run))
                 recon=lossfn(x,y)
                 # Fixed-variance Gaussian channel: energy term is the
                 # mean-dependent part of KL to a unit Gaussian. Not a measured
                 # entropy rate. No clipping, quantization or audio denoising.
                 rate=.5*code.float().square().mean()
                 loss=recon+a.rate_weight*rate
-                if enhance and a.hybrid and a.phase_weight:
-                    target=lossfn.crop(x.float());pred=lossfn.crop(y.float())
-                    def rel_mse(u,v):return ((u-v).square().mean((1,2))/u.square().mean((1,2)).detach().clamp_min(1e-8)).mean()
-                    phase=.5*(rel_mse(target,pred)+rel_mse(target.diff(dim=-1),pred.diff(dim=-1)))
-                    loss=loss+a.phase_weight*phase
+                if (a.long_run or (enhance and a.hybrid)) and a.phase_weight:
+                    with torch.autocast(device_type=x.device.type,enabled=False):
+                        phase=phase_distance(x,y,lossfn)
+                    phase_gain=a.phase_weight*(min(1.,(step+1)/20000) if a.long_run else 1.)
+                    loss=loss+phase_gain*phase
             if not torch.isfinite(loss):raise RuntimeError("Nonfinite progressive codec loss")
             loss.backward();grad=nn.utils.clip_grad_norm_(params,5.,error_if_nonfinite=True)
             opt.step();step+=1
             if step%20==0:
                 monitor.scalars(step,**{"train/loss":float(loss.detach()),"train/recon":float(recon.detach()),
                     "train/latent_rms":float((2*rate.detach()).sqrt()),"train/noise_sigma":scale,
-                    "train/gradient_norm":float(grad)})
+                    "train/gradient_norm":float(grad),"train/lr":lr})
             progress.report(step,a.every,last)
-            if step==initial+1 or step%a.every==0 or time.monotonic()-last>=300:
+            if a.long_run:
+                # Save frequently for recovery, without running the entire
+                # held-out audio benchmark every five minutes.
+                due=step==initial+1 or step%a.every==0 or time.monotonic()-last_validation>=1800
+                if due or time.monotonic()-last>=300:
+                    save();last=time.monotonic()
+                    if due:
+                        validate(step!=initial+1);last_validated=step;last_validation=time.monotonic()
+                    auto_publish()
+            elif step==initial+1 or step%a.every==0 or time.monotonic()-last>=300:
                 save();validate(step!=initial+1);last=time.monotonic();last_validated=step
                 auto_publish()
         if step>initial:
@@ -478,7 +528,7 @@ def main():
     enh.add_argument("--fast-dim",type=asmr.integer,default=8)
     enh.add_argument("--hybrid",action="store_true")
     enh.add_argument("--init-enhancement")
-    enh.add_argument("--phase-weight",type=float,default=1.)
+
     for q in (base,enh):
         q.add_argument("cache");q.add_argument("checkpoint")
         q.add_argument("--minutes",type=asmr.positive);q.add_argument("--steps",type=asmr.integer)
@@ -486,6 +536,10 @@ def main():
         q.add_argument("--batch",type=asmr.integer,default=2)
         q.add_argument("--every",type=asmr.integer,default=2000)
         q.add_argument("--lr",type=asmr.positive,default=1e-4)
+        q.add_argument("--long-run",action="store_true",help="Scheduled LR, relative latent noise, phase loss and recording-balanced sampling")
+        q.add_argument("--schedule-steps",type=asmr.integer,default=500000)
+        q.add_argument("--lr-warmup",type=asmr.integer,default=2000)
+        q.add_argument("--phase-weight",type=float,default=1.)
         q.add_argument("--latent-noise",type=float,default=.08)
         q.add_argument("--rate-weight",type=float,default=.002)
         q.add_argument("--robust-warmup",type=asmr.integer,default=10000)
@@ -496,7 +550,8 @@ def main():
     if a.minutes is None and a.steps is None:p.error("Set a time or step budget")
     if any(not math.isfinite(v) or v<0 for v in (a.latent_noise,a.rate_weight)):
         p.error("Latent noise and rate weight must be finite nonnegative")
-    if a.command=="enhance" and (not math.isfinite(a.phase_weight) or a.phase_weight<0):p.error("Phase weight must be finite nonnegative")
+    if not math.isfinite(a.phase_weight) or a.phase_weight<0:p.error("Phase weight must be finite nonnegative")
+    if a.long_run and a.schedule_steps<=a.lr_warmup:p.error("Schedule horizon must exceed warmup")
     if a.device.startswith("cuda") and not torch.cuda.is_available():p.error("CUDA unavailable")
     train(a)
 
