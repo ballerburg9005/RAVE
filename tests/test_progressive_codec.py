@@ -1,7 +1,7 @@
 """Regression tests for the progressive codec, independent of real data."""
 import unittest
 import torch
-from progressive_codec import ProgressiveCodec,FeatureCorrection
+from progressive_codec import ProgressiveCodec,FeatureCorrection,scheduled_lr,perturb,phase_distance
 
 class TestProgressiveCodec(unittest.TestCase):
     def setUp(self):
@@ -9,6 +9,28 @@ class TestProgressiveCodec(unittest.TestCase):
         torch.manual_seed(7)
         self.core=ProgressiveCodec(width=8,dim=4)
         self.x=torch.randn(1,2,2048)*.05
+
+    def test_multiday_schedule(self):
+        peak=1e-4;horizon=500000
+        self.assertAlmostEqual(scheduled_lr(0,peak,horizon),peak*.01)
+        self.assertAlmostEqual(scheduled_lr(2000,peak,horizon),peak)
+        self.assertAlmostEqual(scheduled_lr(125000,peak,horizon),peak)
+        self.assertAlmostEqual(scheduled_lr(horizon,peak,horizon),peak*.2)
+        self.assertAlmostEqual(scheduled_lr(horizon+12345,peak,horizon),peak*.2)
+        self.assertGreater(scheduled_lr(200000,peak,horizon),scheduled_lr(400000,peak,horizon))
+
+    def test_relative_noise_scale_equivariance(self):
+        z=torch.randn(2,4,64)
+        a=perturb(z,.08,torch.Generator().manual_seed(1),relative=True)
+        b=perturb(z*10,.08,torch.Generator().manual_seed(1),relative=True)
+        torch.testing.assert_close(a,b/10)
+        self.assertTrue(torch.isfinite(perturb(torch.zeros_like(z),.08,relative=True)).all())
+
+    def test_phase_objective(self):
+        class Identity:
+            def crop(self,x):return x
+        self.assertEqual(float(phase_distance(self.x,self.x,Identity())),0.)
+        self.assertGreater(float(phase_distance(self.x,self.x.roll(1,-1),Identity())),0.)
 
     def test_standalone(self):
         z=self.core.encode(self.x)
