@@ -49,13 +49,13 @@ def generator_losses(real,fake,relative=False,fidelity=False):
            for (_,rs),(_,fs) in zip(real,fake))/len(real)
     return adv,fm
 
-def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_generator=True,update_discriminator=True,decode_noise=None,phase_weight=0.,grid_weight=0.,latent_noise=0.):
+def refine_update(ae,critic,x,opt_g,opt_d,lossfn,adv_weight,fm_weight,update_generator=True,update_discriminator=True,decode_noise=None,phase_weight=0.,grid_weight=0.,latent_noise=0.,relative_noise=False):
     # Use the exact representation cached by prepare (posterior mean).
     ae.eval()
     with torch.no_grad(): z=ae.encode(x)
     if latent_noise:
         from progressive_codec import perturb
-        z=perturb(z,latent_noise,clean_mix=True)
+        z=perturb(z,latent_noise,clean_mix=True,relative=relative_noise)
     hq=isinstance(critic,HQCritic)
     crop=lossfn.crop if hq else lambda v:v
     target=crop(x)
