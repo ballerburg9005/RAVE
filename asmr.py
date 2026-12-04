@@ -1051,7 +1051,10 @@ def refine_codec(a):
         if deterministic:
             ae.decoder.noise.requires_grad_(False)
             if ae.decoder.noise_long is not None:ae.decoder.noise_long.requires_grad_(False)
-    latent_noise=float(source.get("progressive_settings",{}).get("noise",0.)) if progressive else 0.
+    progressive_settings=source.get("progressive_settings",{}) if progressive else {}
+    latent_noise=float(progressive_settings.get("noise",0.))
+    relative_noise=bool(progressive_settings.get("relative_noise",False))
+    if relative_noise:phase_weight=float(progressive_settings.get("phase_weight",0.))
     fidelity=getattr(ae,"fidelity",False)
     if a.critic_width is None:a.critic_width=96 if fidelity else 16
     if a.adv_weight is None:a.adv_weight=1. if fidelity else .1
@@ -1067,6 +1070,7 @@ def refine_codec(a):
     if hq or a.discriminator_every!=1:settings["discriminator_every"]=a.discriminator_every
     if deterministic:settings.update(deterministic=True,phase_weight=phase_weight,grid_weight=grid_weight)
     if progressive:settings["latent_noise"]=latent_noise
+    if relative_noise:settings["relative_noise"]=True
     step=0
     if a.resume:
         ck=torch.load(a.checkpoint,map_location=a.device,weights_only=True)
@@ -1103,7 +1107,7 @@ def refine_codec(a):
             # FP32 by default for this experimental adversarial phase.
             if hq:x,_=augment_stereo(x,x)
             stats=refine_update(ae,critic,x,opt_g,opt_d,lossfn,a.adv_weight,a.fm_weight,step>=a.warmup,
-                                step<a.warmup or (step-a.warmup)%a.discriminator_every==0,decode_noise=False if deterministic else None,phase_weight=phase_weight,grid_weight=grid_weight,latent_noise=latent_noise)
+                                step<a.warmup or (step-a.warmup)%a.discriminator_every==0,decode_noise=False if deterministic else None,phase_weight=phase_weight,grid_weight=grid_weight,latent_noise=latent_noise,relative_noise=relative_noise)
             step+=1
             eta=progress.report(step,a.every,last_save)
             if step==initial+1 or step%a.log_every==0 or eta is not None:
