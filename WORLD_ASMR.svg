@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="790" viewBox="0 0 1180 790" role="img" aria-labelledby="title desc">
+<title id="title">WORLD-ASMR architecture</title><desc id="desc">Stereo recordings train a custom RAVE codec and supply behavioral observations through BEATs and physical descriptors. At generation, a macro planner, event planner and acoustic renderer create new full RAVE latents decoded by custom RAVE. Listener marks rank alternative behavioral plans.</desc>
+<defs>
+  <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#7994aa"/></marker>
+  <marker id="blue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#6fbce6"/></marker>
+  <marker id="green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#7bd9a7"/></marker>
+  <style>
+  text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;fill:#eafbff}
+  .title{font-size:34px;font-weight:750}.sub{font-size:16px;fill:#9fb6c8}
+  .label{font-size:15px;font-weight:700;letter-spacing:1.5px;fill:#9fb6c8}
+  .heading{font-size:20px;font-weight:700}.body{font-size:15px;fill:#b5c8d7}
+  .tiny{font-size:13px;fill:#91acbf}.rate{font-size:14px;font-weight:700;fill:#92d8fc}
+  .card{fill:#162735;stroke:#38536a;stroke-width:1.5}.plan{fill:#122e41;stroke:#5597bf;stroke-width:1.5}
+  .audio{fill:#16342d;stroke:#4f9d83;stroke-width:1.5}
+  .arr{fill:none;stroke:#7994aa;stroke-width:2;marker-end:url(#arrow)}
+  .ba{fill:none;stroke:#6fbce6;stroke-width:2;marker-end:url(#blue)}
+  .ga{fill:none;stroke:#7bd9a7;stroke-width:2;marker-end:url(#green)}
+  </style>
+</defs>
+<rect width="1180" height="790" rx="24" fill="#0b1722"/>
+<text x="40" y="57" class="title">WORLD-ASMR</text>
+<text x="40" y="85" class="sub">Separate the artist’s long-session behavior from the acoustic detail that makes it feel real.</text>
+<text x="40" y="130" class="label">TRAINING • AUTHORIZED ARTIST RECORDINGS ONLY</text>
+<rect x="40" y="154" width="214" height="125" rx="13" class="card"/>
+<text x="57" y="185" class="heading">Stereo MP3s</text>
+<text x="57" y="211" class="body">48 kHz L/R decode</text>
+<text x="57" y="233" class="body">No denoise or gains</text>
+<text x="57" y="255" class="tiny">Recording-level holdout</text>
+<path d="M254 192 H302" class="arr"/>
+<rect x="306" y="148" width="296" height="95" rx="12" class="plan"/>
+<text x="322" y="175" class="heading">Behavior extraction</text>
+<text x="322" y="199" class="body">Frozen BEATs + 40 stereo features</text>
+<text x="322" y="221" class="rate">2 s events / 0.5 Hz</text>
+<path d="M254 239 H277 V309 H302" class="arr"/>
+<rect x="306" y="258" width="296" height="100" rx="12" class="audio"/>
+<text x="322" y="286" class="heading">Custom RAVE v2.4</text>
+<text x="322" y="310" class="body">Train stereo codec from scratch</text>
+<text x="322" y="334" class="rate">Full acoustic latents • 23.44 Hz*</text>
+<path d="M602 193 H649" class="ba"/>
+<rect x="654" y="148" width="486" height="95" rx="12" class="plan"/>
+<text x="670" y="175" class="heading">Learn the artist’s behavioral playbook</text>
+<text x="670" y="200" class="body">Chronological sessions → macro statistics → two flows</text>
+<text x="670" y="222" class="tiny">Mean, variability, trend • whole-session attention</text>
+<path d="M602 309 H649" class="ga"/>
+<rect x="654" y="258" width="486" height="100" rx="12" class="audio"/>
+<text x="670" y="286" class="heading">Learn acoustic rendering</text>
+<text x="670" y="310" class="body">Aligned full latents guided by behavioral context</text>
+<text x="670" y="334" class="tiny">Frozen custom codec • no generic synthesis model</text>
+<line x1="40" y1="388" x2="1140" y2="388" stroke="#314758"/>
+<text x="40" y="420" class="label">GENERATION • NEW SESSION</text>
+<rect x="40" y="445" width="200" height="143" rx="13" class="plan"/>
+<text x="55" y="475" class="heading">Macro flow</text>
+<text x="55" y="501" class="rate">16 s / 0.0625 Hz</text>
+<text x="55" y="529" class="body">Whole session arc</text>
+<text x="55" y="551" class="body">225 states / hour</text>
+<text x="55" y="573" class="tiny">Noised real outline</text>
+<path d="M240 517 H260" class="ba"/>
+<rect x="265" y="445" width="200" height="143" rx="13" class="plan"/>
+<text x="280" y="475" class="heading">Event flow</text>
+<text x="280" y="501" class="rate">2 s / 0.5 Hz</text>
+<text x="280" y="529" class="body">Behavior transitions</text>
+<text x="280" y="551" class="body">1,800 states / hour</text>
+<text x="280" y="573" class="tiny">Jointly generated</text>
+<path d="M465 517 H485" class="ba"/>
+<rect x="490" y="445" width="240" height="143" rx="13" class="audio"/>
+<text x="505" y="475" class="heading">Acoustic flow</text>
+<text x="505" y="501" class="rate">23.44 frames / s*</text>
+<text x="505" y="529" class="body">~22 s local windows</text>
+<text x="505" y="551" class="body">Fixed prior prefix</text>
+<text x="505" y="573" class="tiny">Attends to full macro plan</text>
+<path d="M730 517 H750" class="ga"/>
+<rect x="755" y="445" width="180" height="143" rx="13" class="audio"/>
+<text x="770" y="475" class="heading">RAVE decoder</text>
+<text x="770" y="502" class="body">Frozen custom</text>
+<text x="770" y="524" class="body">trained weights</text>
+<text x="770" y="551" class="rate">48 kHz stereo</text>
+<text x="770" y="573" class="tiny">Full latent space</text>
+<path d="M935 517 H955" class="ga"/>
+<rect x="960" y="445" width="180" height="143" rx="13" class="audio"/>
+<text x="975" y="475" class="heading">New ASMR</text>
+<g transform="translate(977 506)" fill="none" stroke="#7bd9a7" stroke-width="2.5" stroke-linecap="round">
+<path d="M0 10L7 10L13 -3L19 23L25 -12L31 30L37 2L43 19L49 10L55 10L61 -5L67 24L73 3L79 18L85 10L91 10L97 -10L103 30L109 0L115 20L121 8L132 10"/>
+<path d="M0 43L7 43L13 34L19 52L25 23L31 61L37 37L43 51L49 43L55 43L61 29L67 58L73 39L79 49L85 43L91 43L97 31L103 57L109 35L115 51L121 41L132 43" opacity=".7"/>
+</g>
+<text x="975" y="573" class="tiny">New float32 L/R</text>
+<path d="M1050 588 V623 H789" class="arr"/>
+<rect x="40" y="626" width="744" height="105" rx="13" class="card"/>
+<text x="58" y="654" class="heading">Listener preference loop</text>
+<text x="58" y="681" class="body">Explicit tingle / no-effect marks → preceding minute of behavior → validated reward</text>
+<text x="58" y="705" class="body">Rank candidate plans before rendering; keep the custom decoder frozen.</text>
+<path d="M100 626 V601 H140 V588" class="ba"/>
+<text x="40" y="760" class="tiny">*At 48 kHz and hop 2048. All waveform quality and artist fidelity remain subject to real listening tests.</text>
+</svg>
