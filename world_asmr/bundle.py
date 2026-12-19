@@ -32,6 +32,7 @@ def main():
         if ck.exists(): cmd.append("--resume")
         call("world_asmr.run",*cmd)
     def generate(label,extra,seconds):
+        seconds=min(seconds,max(r["samples"] for r in d["records"] if r["split"]=="train")/48000)
         ck=out/"render.pt"
         tag=sha(ck)[:10]
         path=out/f"{label}-{tag}.wav"
