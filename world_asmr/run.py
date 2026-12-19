@@ -49,6 +49,8 @@ class Corpus:
         self.data=[]
         for r in self.records:
             sid=r["id"]
+            if sha(self.root/f"{sid}.plan.npy")!=r["plan_sha"] or sha(self.root/f"{sid}.z.npy")!=r["z_sha"]:
+                raise ValueError("Cache recording hash mismatch")
             p=np.load(self.root/f"{sid}.plan.npy",mmap_mode="r")
             z=np.load(self.root/f"{sid}.z.npy",mmap_mode="r")
             self.data.append((p,z))
@@ -59,7 +61,13 @@ class Corpus:
         # Random macro-aligned crop, long enough to span the full session when possible.
         maxoff=max(0,(len(p)-MAX_EVENTS)//MACRO)
         off=rng.randint(0,maxoff)*MACRO
-        plan=torch.from_numpy(np.array(p[off:off+MAX_EVENTS],dtype=np.float32))
+        length=min(MAX_EVENTS,len(p)-off)
+        # Most training examples retain the complete session. Some aligned crops
+        # teach shorter lengths and prevent dependence on the original boundary.
+        if kind!="render" and length>=128 and rng.random()<.25:
+            length=rng.randint(8,max(8,length//MACRO))*MACRO
+            off+=rng.randint(0,max(0,(min(MAX_EVENTS,len(p)-off)-length)//MACRO))*MACRO
+        plan=torch.from_numpy(np.array(p[off:off+length],dtype=np.float32))
         macro=pool(plan)
         pm=torch.arange(len(macro),dtype=torch.float32)*MACRO
         empty=torch.empty((1,0))
@@ -83,6 +91,12 @@ class Corpus:
         if kind=="render" and rng.random()<.85 and len(x)>2:
             k=min(PREFIX,len(x)-1)
             known[:k if rng.random()<.5 else rng.randint(1,k)]=True
+        elif kind!="render" and len(x)>4 and rng.random()<.25:
+            # Teach whole-session gap filling as well as generation from noise.
+            # The hidden interval is at least half of the current sequence.
+            gap=rng.randint(max(1,len(x)//2),len(x)-1)
+            start=rng.randint(0,len(x)-gap)
+            known[:start]=True;known[start+gap:]=True
         return x,c,m,pos,mp,known
 
     def batch(self,kind,batch,rng,device):
@@ -210,6 +224,7 @@ def generate(args):
         matches=[r for r in d["records"] if r["id"]==sid and r["split"]=="val"]
         if len(matches)!=1: raise ValueError("Choose a held-out ID from dataset.json")
         r=matches[0]
+        if sha(root/f"{sid}.plan.npy")!=r["plan_sha"] or sha(root/f"{sid}.z.npy")!=r["z_sha"]: raise ValueError("Held-out cache changed")
         frames=min(math.ceil(args.seconds*SR/codec.hop),math.ceil(r["samples"]/codec.hop))
         plan=torch.from_numpy(np.load(root/f"{sid}.plan.npy")[:math.ceil(frames*codec.hop/(SR*EVENT))]).to(device)
         macro=pool(plan)
@@ -229,16 +244,20 @@ def generate(args):
         candidates=[]
         prng=random.Random(args.seed)
         anchors=[]
-        if args.variation<1.:
-            for r in d["records"]:
-                if r["split"]!="train": continue
-                ap=np.load(root/f"{r['id']}.plan.npy",mmap_mode="r")
-                if len(ap)>=n: anchors.append((r["id"],ap))
-            if not anchors: print("No training recording long enough; using unconditional plan")
+        for r in d["records"]:
+            if r["split"]!="train": continue
+            ap=np.load(root/f"{r['id']}.plan.npy",mmap_mode="r")
+            if len(ap)>=n: anchors.append((r["id"],ap,r["plan_sha"]))
+        if not anchors:
+            if not args.allow_longer_than_training:
+                raise ValueError("Requested duration exceeds all training recordings; reduce seconds or explicitly allow extrapolation")
+            print("WARNING: duration exceeds every training recording; using extrapolative unconditional plan")
+        if args.variation>=1.: anchors=[]
         for _ in range(args.candidates):
             aid,off,anchor=None,None,None
             if anchors:
-                aid,ap=prng.choice(anchors)
+                aid,ap,expected=prng.choice(anchors)
+                if sha(root/f"{aid}.plan.npy")!=expected: raise ValueError("Anchor cache changed")
                 off=prng.randint(0,(len(ap)-n)//MACRO)*MACRO
                 anchor=torch.from_numpy(np.array(ap[off:off+n],dtype=np.float32)).to(device)
             q,mc=plan_generate(mnet,enet,n,device,args.plan_steps,anchor,args.variation)
@@ -275,7 +294,7 @@ def main():
     for k in ("cache","codec","out"): g.add_argument("--"+k,required=True)
     for k in ("macro","event","renderer","oracle","reconstruct","reward"): g.add_argument("--"+k)
     g.add_argument("--seconds",type=float,default=600);g.add_argument("--steps",type=int,default=24);g.add_argument("--plan-steps",type=int,default=32)
-    g.add_argument("--variation",type=float,default=.7,help="Noise amount for coarse outline; 1=unconditional generation");g.add_argument("--candidates",type=int,default=1);g.add_argument("--seed",type=int,default=123);g.add_argument("--device",default="cuda")
+    g.add_argument("--variation",type=float,default=.55,help="Noise amount for coarse outline; 1=unconditional generation");g.add_argument("--allow-longer-than-training",action="store_true");g.add_argument("--candidates",type=int,default=1);g.add_argument("--seed",type=int,default=123);g.add_argument("--device",default="cuda")
     a=p.parse_args()
     if a.cmd=="train": train(a)
     else:
