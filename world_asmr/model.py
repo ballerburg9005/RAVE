@@ -78,7 +78,17 @@ def flow_loss(net,b,guide_noise=.05):
     mix=torch.where(known[...,None],x,mix)
     pred=net(mix,t,known,cond,mem,valid,mvalid,positions,mp)
     mask=(valid & ~known)[...,None]
-    return ((pred.float()-(eps-x).float()).square()*mask).sum()/((mask.sum()*x.shape[-1]).clamp_min(1))
+    residual=pred.float()-(eps-x).float()
+    loss=(residual.square()*mask).sum()/((mask.sum()*x.shape[-1]).clamp_min(1))
+    # Fixed positive quadratic weighting of nearby latent transitions,
+    # not a waveform loss or an extra latent stream.
+    if net.local:
+        for lag,w in ((1,.10),(4,.05)):
+            if x.shape[1]>lag:
+                pair=mask[:,lag:] & mask[:,:-lag]
+                diff=residual[:,lag:]-residual[:,:-lag]
+                loss=loss+w*(diff.square()*pair).sum()/((pair.sum()*x.shape[-1]).clamp_min(1))
+    return loss
 
 
 @torch.inference_mode()
