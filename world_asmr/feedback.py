@@ -1,8 +1,8 @@
 """Local, opt-in listener buttons and conservative plan-only preference model."""
 import argparse
-import html
 import json
 import math
+import mimetypes
 import re
 import secrets
 import time
@@ -53,6 +53,7 @@ def auc(y,p):
 
 def fit(logs,out):
     by={}
+    generated_groups=set()
     dataset=None
     for path in sorted(Path(logs).glob("*.jsonl")):
         for line in path.read_text().splitlines():
@@ -62,18 +63,21 @@ def fit(logs,out):
             if dataset is None: dataset=r["dataset"]
             if r["dataset"]!=dataset: raise ValueError("Do not mix dataset versions")
             # Group by actual generated audio hash, not by page refresh.
-            key=r["audio_sha"]
+            key=r.get("anchor_source") or r["audio_sha"]
+            if r.get("kind","generated")=="generated": generated_groups.add(key)
             rows=by.setdefault(key,[])
-            if any(abs(x[0]-r["seconds"])<15 for x in rows): continue
+            if any(x[3]==r["audio_sha"] and abs(x[0]-r["seconds"])<15 for x in rows): continue
             path2=Path(r["plan"])
             if sha(path2)!=r["plan_sha"]: raise ValueError("Feedback plan changed")
             plan=np.load(path2)
-            rows.append((r["seconds"],features(plan,r["seconds"]),int(r["label"]=="tingle")))
-    if len(by)<4: raise ValueError("Need explicit responses across >=4 different generated sessions")
+            rows.append((r["seconds"],features(plan,r["seconds"]),int(r["label"]=="tingle"),r["audio_sha"],r.get("kind","generated")))
+    if len(by)<4: raise ValueError("Need explicit responses across >=4 independent source-outline or unconditional-session groups")
+    if len(generated_groups)<2: raise ValueError("Need at least two independent generated-session groups, even if reference marks are available")
     groups=list(by)
     x=np.stack([r[1] for k in groups for r in by[k]])
     y=np.array([r[2] for k in groups for r in by[k]])
     g=np.array([i for i,k in enumerate(groups) for r in by[k]])
+    generated=np.array([r[4]=="generated" for k in groups for r in by[k]])
     if min(sum(y==0),sum(y==1))<12: raise ValueError("Need >=12 separated explicit marks of each type")
     pred=np.zeros(len(y))
     for i in range(len(groups)):
@@ -81,18 +85,21 @@ def fit(logs,out):
         if len(np.unique(y[mask]))!=2: raise ValueError("Both labels must occur across multiple sessions")
         pred[~mask]=probs(x[~mask],logistic(x[mask],y[mask]))
     quality=auc(y,pred)
-    print("Leave-one-generated-session-out AUC:",quality)
-    if quality<.60: raise ValueError("Reward did not beat conservative validation gate; collect more feedback")
+    gy=y[generated]
+    if len(np.unique(gy))!=2: raise ValueError("Generated examples must contain both labels")
+    gquality=auc(gy,pred[generated])
+    print("Leave-one-source-group-out AUC:",quality,"; generated-only heldout AUC:",gquality)
+    if min(quality,gquality)<.60: raise ValueError("Reward did not beat conservative validation gate; collect more feedback")
     mean,std,w=logistic(x,y)
     out=Path(out)
     if out.suffix!=".npz" or out.exists(): raise ValueError("Use a new .npz reward filename")
-    np.savez(out,mean=mean,std=std,w=w,dataset=np.array(dataset),cv_auc=quality,labels=len(y))
+    np.savez(out,mean=mean,std=std,w=w,dataset=np.array(dataset),cv_auc=quality,generated_cv_auc=gquality,labels=len(y))
     print("Wrote reward; it ranks plans, never changes codec weights")
 
 
 def load_reward(path,dataset):
     d=dict(np.load(path,allow_pickle=False))
-    if str(d["dataset"])!=dataset or float(d["cv_auc"])<.60:
+    if str(d["dataset"])!=dataset or min(float(d["cv_auc"]),float(d["generated_cv_auc"]))<.60:
         raise ValueError("Incompatible/unvalidated reward")
     return d["mean"],d["std"],d["w"]
 
@@ -101,24 +108,33 @@ def score_plan(plan,model):
     if len(plan)*EVENT<60: raise ValueError("Reward needs at least 60 seconds of planned context")
     times=np.arange(60,len(plan)*EVENT+1,10)
     x=np.stack([features(plan,t) for t in times])
-    return float(probs(x,model).mean())
+    z=(x-model[0])/model[1]
+    return float(np.clip(probs(x,model).mean()-.15*np.mean(np.abs(z)>3),0,1))
 
 
-def listen(audio,logs,port):
-    audio=Path(audio).resolve();plan=audio.with_suffix(".plan.npy");meta=audio.with_suffix(".meta.json")
-    info=json.loads(meta.read_text())
-    if info.get("oracle") or info.get("reconstruct"): raise ValueError("Feedback must be on generated plans")
+def listen(audio,logs,port,reference=None):
+    audio=Path(audio).resolve()
+    if reference:
+        plan,info=reference
+        plan=Path(plan).resolve()
+        kind="reference"
+    else:
+        plan=audio.with_suffix(".plan.npy");meta=audio.with_suffix(".meta.json")
+        info=json.loads(meta.read_text())
+        if info.get("oracle") or info.get("reconstruct"): raise ValueError("Feedback must be on generated plans or explicit training references")
+        kind="generated"
     if not audio.is_file() or not plan.is_file(): raise ValueError("Missing audio/plan")
     logs=Path(logs).resolve();logs.mkdir(parents=True,exist_ok=True)
     session=secrets.token_hex(16);token=secrets.token_hex(24)
+    media_type=mimetypes.guess_type(audio.name)[0] or "application/octet-stream"
     log=logs/f"{session}.jsonl";audio_hash=sha(audio);plan_hash=sha(plan)
     page="""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ASMR listener</title><style>body{background:#10151d;color:#e8f0f5;font:18px system-ui;max-width:680px;margin:60px auto;padding:20px}audio{width:100%;margin:20px 0}button,select{font:inherit;background:#27384a;color:white;border:1px solid #53677c;border-radius:12px;padding:15px;margin:6px}button:first-of-type{background:#28615a}p{line-height:1.5;color:#b9c8d5}</style>
 <h1>ASMR listener</h1><p>Listen normally. Mark an actual experience, not every second. Missing marks aren't negatives.</p>
 <audio id=a controls preload=metadata src="/audio"></audio>
 <label>Receptive right now? <select id=r><option value=unknown>Not sure</option><option value=receptive>Yes</option><option value=not_receptive>No</option></select></label>
-<div><button onclick="mark('tingle')">Tingle / excellent response</button><button onclick="mark('no_effect')">Explicitly no effect</button></div><p id=status aria-live=polite></p><p>Marks use the preceding minute of the plan. Only explicit marks are recorded locally.</p>
-<script>const a=document.querySelector('#a'),r=document.querySelector('#r'),s=document.querySelector('#status');async function mark(label){if(a.currentTime<60){s.textContent='Listen for at least one minute first.';return}if(a.paused){s.textContent='Resume listening before marking.';return}try{const v=await fetch('/mark',{method:'POST',headers:{'Content-Type':'application/json','X-Session-Token':'TOKEN'},body:JSON.stringify({label,seconds:a.currentTime,receptive:r.value})});s.textContent=v.ok?'Saved locally.':'Not saved.'}catch(e){s.textContent='Failed to save.'}}</script>""".replace("TOKEN",token)
+<div><button onclick="mark('tingle')">Actual tingle</button><button onclick="mark('no_effect')">Explicitly no effect</button></div><p id=status aria-live=polite></p><p>Marks use the preceding minute of the plan. Only explicit marks are recorded locally.</p>
+<script>const a=document.querySelector('#a'),r=document.querySelector('#r'),s=document.querySelector('#status');let heard=0,last=0;a.addEventListener('seeking',()=>{heard=0;last=a.currentTime});a.addEventListener('ratechange',()=>{heard=0;last=a.currentTime});a.addEventListener('timeupdate',()=>{const d=a.currentTime-last;if(!a.paused&&!a.seeking&&a.playbackRate===1&&d>=0&&d<1.5)heard+=d;else if(d<0||d>=1.5)heard=0;last=a.currentTime});async function mark(label){if(heard<60||a.currentTime<60){s.textContent='Listen continuously for a minute first (seeking resets the interval).';return}if(a.paused||a.playbackRate!==1){s.textContent='Resume normal-speed listening before marking.';return}try{const v=await fetch('/mark',{method:'POST',headers:{'Content-Type':'application/json','X-Session-Token':'TOKEN'},body:JSON.stringify({label,seconds:a.currentTime,receptive:r.value,heard,rate:a.playbackRate})});s.textContent=v.ok?'Saved locally.':'Not saved.'}catch(e){s.textContent='Failed to save.'}}</script>""".replace("TOKEN",token)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path=="/":
@@ -133,7 +149,7 @@ def listen(audio,logs,port):
                 start=int(m[1]);end=min(end,int(m[2])) if m[2] else end
                 if start>end: self.send_error(416);return
             self.send_response(206 if range_ else 200)
-            self.send_header("Content-Type","audio/wav");self.send_header("Accept-Ranges","bytes");self.send_header("Content-Length",str(end-start+1))
+            self.send_header("Content-Type",media_type);self.send_header("Accept-Ranges","bytes");self.send_header("Content-Length",str(end-start+1))
             if range_: self.send_header("Content-Range",f"bytes {start}-{end}/{size}")
             self.end_headers()
             try:
@@ -150,9 +166,10 @@ def listen(audio,logs,port):
                 n=int(self.headers.get("Content-Length","0"))
                 if not 0<n<=2048: raise ValueError()
                 r=json.loads(self.rfile.read(n))
-                t=float(r["seconds"])
+                t=float(r["seconds"]);heard=float(r["heard"])
+                if not 60<=heard<=t+.5 or float(r["rate"])!=1: raise ValueError()
                 if r["label"] not in ("tingle","no_effect") or r["receptive"] not in ("unknown","receptive","not_receptive") or not 60<=t<=info["seconds"]+.1: raise ValueError()
-                row=dict(label=r["label"],seconds=t,receptive=r["receptive"],dataset=info["dataset"],audio_sha=audio_hash,plan_sha=plan_hash,plan=str(plan),session=session,wall_time=time.time())
+                row=dict(label=r["label"],seconds=t,heard=heard,receptive=r["receptive"],dataset=info["dataset"],audio_sha=audio_hash,anchor_source=info.get("anchor_source"),kind=kind,plan_sha=plan_hash,plan=str(plan),session=session,wall_time=time.time())
                 with log.open("a") as f: f.write(json.dumps(row)+"\n")
                 self.send_response(204);self.end_headers()
             except (ValueError,KeyError,TypeError): self.send_error(400)
@@ -164,9 +181,18 @@ def listen(audio,logs,port):
 def main():
     p=argparse.ArgumentParser();s=p.add_subparsers(dest="cmd",required=True)
     a=s.add_parser("listen");a.add_argument("audio");a.add_argument("--logs",required=True);a.add_argument("--port",type=int,default=8765)
+    a=s.add_parser("listen-reference");a.add_argument("--cache",required=True);a.add_argument("--id",required=True);a.add_argument("--logs",required=True);a.add_argument("--port",type=int,default=8765)
     a=s.add_parser("fit");a.add_argument("--logs",required=True);a.add_argument("--out",required=True)
     a=p.parse_args()
     if a.cmd=="listen": listen(a.audio,a.logs,a.port)
+    elif a.cmd=="listen-reference":
+        cache=Path(a.cache);meta=cache/"dataset.json"
+        d=json.loads(meta.read_text())
+        matches=[r for r in d["records"] if r["split"]=="train" and r["id"]==a.id]
+        if len(matches)!=1: raise ValueError("Choose a training source ID, never a held-out recording")
+        r=matches[0];plan=cache/f"{r['id']}.plan.npy"
+        if sha(r["path"])!=r["sha256"] or sha(plan)!=r["plan_sha"]: raise ValueError("Reference changed")
+        listen(r["path"],a.logs,a.port,(plan,dict(dataset=sha(meta),seconds=r["samples"]/48000,anchor_source=r["id"])))
     else: fit(a.logs,a.out)
 
 
