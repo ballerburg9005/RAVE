@@ -78,7 +78,7 @@
 <path d="M935 517 H955" class="ga"/>
 <rect x="960" y="445" width="180" height="143" rx="13" class="audio"/>
 <text x="975" y="475" class="heading">New ASMR</text>
-<g transform="translate(977 506)" fill="none" stroke="#7bd9a7" stroke-width="2.5" stroke-linecap="round">
+<g transform="translate(977 503) scale(1 .75)" fill="none" stroke="#7bd9a7" stroke-width="2.5" stroke-linecap="round">
 <path d="M0 10L7 10L13 -3L19 23L25 -12L31 30L37 2L43 19L49 10L55 10L61 -5L67 24L73 3L79 18L85 10L91 10L97 -10L103 30L109 0L115 20L121 8L132 10"/>
 <path d="M0 43L7 43L13 34L19 52L25 23L31 61L37 37L43 51L49 43L55 43L61 29L67 58L73 39L79 49L85 43L91 43L97 31L103 57L109 35L115 51L121 41L132 43" opacity=".7"/>
 </g>
