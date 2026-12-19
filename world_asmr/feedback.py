@@ -85,7 +85,7 @@ def fit(logs,out):
     if quality<.60: raise ValueError("Reward did not beat conservative validation gate; collect more feedback")
     mean,std,w=logistic(x,y)
     out=Path(out)
-    if out.exists(): raise ValueError("Use a new reward filename")
+    if out.suffix!=".npz" or out.exists(): raise ValueError("Use a new .npz reward filename")
     np.savez(out,mean=mean,std=std,w=w,dataset=np.array(dataset),cv_auc=quality,labels=len(y))
     print("Wrote reward; it ranks plans, never changes codec weights")
 
