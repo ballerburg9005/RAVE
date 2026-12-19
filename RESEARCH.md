@@ -379,3 +379,9 @@ for commands, [RESEARCH-HISTORY.md](RESEARCH-HISTORY.md) for the dated
 numerical record. The only established near-term target is a faithful
 generative representation of real ASMR audio; actual listener response
 still requires separate evaluation.
+
+## 2026-12-19 — WORLD-ASMR separate implementation
+
+The user reported the progressive/dual-rate codec was worse than RAVE in listening and pushed too much work into acoustic latent generation. That observation is subjective; no matched metrics were supplied. The new `world-asmr` branch deliberately does not modify those experiments. It uses stock RAVE v2.4 trained on the actual stereo corpus, full raw latents, 48 kHz unnormalized PCM, frozen BEATs context + measured stereo descriptors at 0.5 Hz, a 0.0625 Hz macro flow, bidirectional event flow, partial-noise variation of coarse source outlines, and a local conditional flow renderer with full-session macro context and fixed prior prefix. Listener feedback is opt-in, plan-only preference reranking; no unmarked negatives or codec weight updates. See [WORLD_ASMR.md](WORLD_ASMR.md) for the reasoning, one planned workflow, checkpoints and capped GPU budget.
+
+Synthetic CPU integration tests pass (mock stereo codec, physical-only cache, all three flows, EMA resume, generation, reconstruction, oracle and overlap). This is not a reconstruction, ASMR quality, real BEATs, or RTX 3090 result. The actual held-out headphone gates remain mandatory. A 99% resemblance or improved tingles is an aspirational listening target, not an established metric or guarantee. No generic audio-generation weights are introduced.
