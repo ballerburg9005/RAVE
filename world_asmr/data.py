@@ -186,7 +186,7 @@ class Codec:
     def encode(self, pcm, block=512):
         import torch
         n = math.ceil(len(pcm)/self.hop)
-        out = np.empty((n,self.dim),np.float16)
+        out = np.empty((n,self.dim),np.float32)
         with torch.inference_mode():
             for a in range(0,n,block):
                 b = min(n,a+block)
@@ -251,10 +251,27 @@ def prepare(args):
         raise ValueError("Supply both BEATs code and weights, or explicitly --physical-only")
     teacher_id = "physical-only" if args.physical_only else sha(args.beats_weights)
     codec = Codec(args.codec,args.device,args.hop,args.margin)
-    spec = dict(version=1,source_manifest=sha(manifest), codec=sha(args.codec), teacher=teacher_id, hop=args.hop, sr=SR,event=EVENT, margin=codec.margin)
+    code_id=None
+    if not args.physical_only:
+        h=hashlib.sha256()
+        code=Path(args.beats_code)
+        for p in sorted(code.rglob("*.py")):
+            h.update(str(p.relative_to(code)).encode());h.update(sha(p).encode())
+        code_id=h.hexdigest()
+    spec = dict(version=2,source_manifest=sha(manifest), codec=sha(args.codec), teacher=teacher_id, teacher_code=code_id, hop=args.hop, sr=SR,event=EVENT, margin=codec.margin)
     if (root/"spec.json").exists() and json.loads((root/"spec.json").read_text())!=spec:
         raise ValueError("Cache provenance mismatch; use new folder")
     json_write(root/"spec.json",spec)
+    if (root/"dataset.json").exists():
+        previous=json.loads((root/"dataset.json").read_text())
+        if previous["spec"]!=spec or sha(root/"stats.npz")!=previous["stats_sha"]:
+            raise ValueError("Completed cache metadata is inconsistent")
+        for r in previous["records"]:
+            sid=r["id"]
+            if sha(root/f"{sid}.z.npy")!=r["z_sha"] or sha(root/f"{sid}.plan.npy")!=r["plan_sha"]:
+                raise ValueError("Completed cache file changed; use a new cache")
+        print("Verified completed dataset; unchanged")
+        return
     teacher = None if args.physical_only else Beats(args.beats_code,args.beats_weights,args.device)
     records = json.loads(manifest.read_text())
     for r in records:
@@ -295,6 +312,7 @@ def prepare(args):
         sid = r["id"]
         np.save(root/f"{sid}.plan.npy",transform(np.load(root/f"{sid}.raw.npy"),stats))
         r.update(json.loads((root/f"{sid}.done").read_text()))
+        r.update(z_sha=sha(root/f"{sid}.z.npy"),plan_sha=sha(root/f"{sid}.plan.npy"))
     json_write(root/"dataset.json",dict(spec=spec,records=records,stats_sha=sha(root/"stats.npz"),latent_dim=codec.dim,plan_dim=len(stats["mean"])))
     print("dataset ready")
 
