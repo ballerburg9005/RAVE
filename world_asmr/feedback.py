@@ -17,7 +17,7 @@ from .data import EVENT,sha
 
 def features(plan, seconds):
     """Delayed history: summarize 0–10, 10–30 and 30–60 s before mark."""
-    t=max(1,min(len(plan),math.ceil(seconds/EVENT)))
+    t=max(1,min(len(plan),math.floor(seconds/EVENT)))
     vals=[]
     for near,far in ((0,10),(10,30),(30,60)):
         a=max(0,t-math.ceil(far/EVENT));b=max(0,t-math.floor(near/EVENT))
@@ -27,10 +27,23 @@ def features(plan, seconds):
     return np.concatenate(vals).astype(np.float64)
 
 
-def logistic(x,y):
+def group_weights(y,groups=None):
+    if groups is None: groups=np.arange(len(y))
+    groups=np.asarray(groups)
+    w=np.zeros(len(y),np.float64)
+    for label in (0,1):
+        subset=y==label
+        unique=np.unique(groups[subset])
+        for key in unique:
+            mask=subset & (groups==key)
+            w[mask]=.5/(len(unique)*mask.sum())
+    return w
+
+
+def logistic(x,y,groups=None):
     mean=x.mean(0);std=np.maximum(x.std(0),.1)
     z=np.clip((x-mean)/std,-4,4)
-    balanced=np.where(y==1,.5/max(1,sum(y==1)),.5/max(1,sum(y==0)))
+    balanced=group_weights(y,groups)
     def f(w):
         logits=z@w[:-1]+w[-1]
         loss=(balanced*(np.logaddexp(0,logits)-y*logits)).sum()+.1*(w[:-1]**2).sum()
@@ -46,9 +59,19 @@ def probs(x,model):
     return expit(np.clip((x-mean)/std,-4,4)@w[:-1]+w[-1])
 
 
-def auc(y,p):
+def auc(y,p,groups=None):
+    # Group-balanced, weighted pairwise AUC. Equal-class/session weighting
+    # prevents a very long marked session from dominating the validation.
     pos=p[y==1];neg=p[y==0]
-    return float(((pos[:,None]>neg[None,:])+.5*(pos[:,None]==neg[None,:])).mean())
+    if not len(pos) or not len(neg): raise ValueError("AUC requires both explicit labels")
+    w=group_weights(y,groups)
+    wp=w[y==1]/w[y==1].sum();wn=w[y==0]/w[y==0].sum()
+    # Bound temporary memory when feedback logs become large.
+    score=0.
+    for a in range(0,len(pos),128):
+        p=pos[a:a+128,None];weight=wp[a:a+128,None]*wn[None,:]
+        score+=float((weight*((p>neg[None,:])+.5*(p==neg[None,:]))).sum())
+    return score
 
 
 def fit(logs,out):
@@ -63,7 +86,7 @@ def fit(logs,out):
             if dataset is None: dataset=r["dataset"]
             if r["dataset"]!=dataset: raise ValueError("Do not mix dataset versions")
             # Group by actual generated audio hash, not by page refresh.
-            key=r.get("anchor_source") or r["audio_sha"]
+            key=r.get("anchor_group") or r.get("anchor_source") or r["audio_sha"]
             if r.get("kind","generated")=="generated": generated_groups.add(key)
             rows=by.setdefault(key,[])
             if any(x[3]==r["audio_sha"] and abs(x[0]-r["seconds"])<15 for x in rows): continue
@@ -83,14 +106,16 @@ def fit(logs,out):
     for i in range(len(groups)):
         mask=g!=i
         if len(np.unique(y[mask]))!=2: raise ValueError("Both labels must occur across multiple sessions")
-        pred[~mask]=probs(x[~mask],logistic(x[mask],y[mask]))
-    quality=auc(y,pred)
+        pred[~mask]=probs(x[~mask],logistic(x[mask],y[mask],g[mask]))
+    quality=auc(y,pred,g)
     gy=y[generated]
     if len(np.unique(gy))!=2: raise ValueError("Generated examples must contain both labels")
-    gquality=auc(gy,pred[generated])
+    if any(len(np.unique(g[generated & (y==v)]))<2 for v in (0,1)):
+        raise ValueError("Each generated label must occur in at least two independent source groups")
+    gquality=auc(gy,pred[generated],g[generated])
     print("Leave-one-source-group-out AUC:",quality,"; generated-only heldout AUC:",gquality)
     if min(quality,gquality)<.60: raise ValueError("Reward did not beat conservative validation gate; collect more feedback")
-    mean,std,w=logistic(x,y)
+    mean,std,w=logistic(x,y,g)
     out=Path(out)
     if out.suffix!=".npz" or out.exists(): raise ValueError("Use a new .npz reward filename")
     np.savez(out,mean=mean,std=std,w=w,dataset=np.array(dataset),cv_auc=quality,generated_cv_auc=gquality,labels=len(y))
@@ -169,7 +194,7 @@ def listen(audio,logs,port,reference=None):
                 t=float(r["seconds"]);heard=float(r["heard"])
                 if not 60<=heard<=t+.5 or float(r["rate"])!=1: raise ValueError()
                 if r["label"] not in ("tingle","no_effect") or r["receptive"] not in ("unknown","receptive","not_receptive") or not 60<=t<=info["seconds"]+.1: raise ValueError()
-                row=dict(label=r["label"],seconds=t,heard=heard,receptive=r["receptive"],dataset=info["dataset"],audio_sha=audio_hash,anchor_source=info.get("anchor_source"),kind=kind,plan_sha=plan_hash,plan=str(plan),session=session,wall_time=time.time())
+                row=dict(label=r["label"],seconds=t,heard=heard,receptive=r["receptive"],dataset=info["dataset"],audio_sha=audio_hash,anchor_source=info.get("anchor_source"),anchor_group=info.get("anchor_group"),kind=kind,plan_sha=plan_hash,plan=str(plan),session=session,wall_time=time.time())
                 with log.open("a") as f: f.write(json.dumps(row)+"\n")
                 self.send_response(204);self.end_headers()
             except (ValueError,KeyError,TypeError): self.send_error(400)
@@ -192,7 +217,7 @@ def main():
         if len(matches)!=1: raise ValueError("Choose a training source ID, never a held-out recording")
         r=matches[0];plan=cache/f"{r['id']}.plan.npy"
         if sha(r["path"])!=r["sha256"] or sha(plan)!=r["plan_sha"]: raise ValueError("Reference changed")
-        listen(r["path"],a.logs,a.port,(plan,dict(dataset=sha(meta),seconds=r["samples"]/48000,anchor_source=r["id"])))
+        listen(r["path"],a.logs,a.port,(plan,dict(dataset=sha(meta),seconds=r["samples"]/48000,anchor_source=r["id"],anchor_group=r.get("group",r["id"]))))
     else: fit(a.logs,a.out)
 
 

@@ -32,7 +32,7 @@ def json_write(p, x):
     t.replace(p)
 
 
-def split(src, dest, seed=123, holdout=.15):
+def split(src, dest, seed=123, holdout=.15, group_fingerprints=False, fingerprint_seconds=300):
     src, dest = Path(src).resolve(), Path(dest).resolve()
     if dest.exists() or src == dest or src in dest.parents:
         raise ValueError("Use a NEW split directory outside source")
@@ -53,16 +53,31 @@ def split(src, dest, seed=123, holdout=.15):
         raise ValueError("Holdout must be between 0 and 1")
     if len(records) < 3:
         raise ValueError("Need at least three distinct stereo source recordings")
-    random.Random(seed).shuffle(records)
-    n = min(len(records)-1, max(1, round(len(records)*holdout)))
+    matches=[]
+    if group_fingerprints:
+        from .fingerprints import group
+        matches=group(records,fingerprint_seconds)
+    else:
+        for r in records: r["group"]=r["id"]
+    groups={}
+    for r in records: groups.setdefault(r["group"],[]).append(r)
+    if len(groups)<3: raise ValueError("Need at least three independent recording groups")
+    keys=list(groups);random.Random(seed).shuffle(keys)
+    target=max(1,round(len(records)*holdout))
+    val_keys=set();n=0
+    for k in keys[:-1]:
+        if n>=target: break
+        val_keys.add(k);n+=len(groups[k])
     for part in ("train", "val"):
         (dest / part).mkdir(parents=True)
-    for i, r in enumerate(records):
-        r["split"] = "val" if i < n else "train"
+    records=[r for k in keys for r in groups[k]]
+    for r in records:
+        r["split"] = "val" if r["group"] in val_keys else "train"
         p = Path(r["path"])
         (dest / r["split"] / (r["id"] + p.suffix.lower())).symlink_to(p)
     json_write(dest / "manifest.json", records)
-    print(f"train={len(records)-n}, held-out={n}")
+    if group_fingerprints: json_write(dest/"fingerprint_matches.json",matches)
+    print(f"train={len(records)-n}, held-out={n}, independent groups={len(groups)}")
 
 
 def physical(x):
@@ -320,13 +335,13 @@ def prepare(args):
 def main():
     p=argparse.ArgumentParser()
     s=p.add_subparsers(dest="cmd",required=True)
-    a=s.add_parser("split"); a.add_argument("source"); a.add_argument("out"); a.add_argument("--seed",type=int,default=123); a.add_argument("--holdout",type=float,default=.15)
+    a=s.add_parser("split"); a.add_argument("source"); a.add_argument("out"); a.add_argument("--seed",type=int,default=123); a.add_argument("--holdout",type=float,default=.15); a.add_argument("--group-fingerprints",action="store_true"); a.add_argument("--fingerprint-seconds",type=int,default=300)
     a=s.add_parser("prepare")
     for k in ("manifest","codec","out"): a.add_argument("--"+k,required=True)
     a.add_argument("--beats-code"); a.add_argument("--beats-weights"); a.add_argument("--physical-only",action="store_true")
     a.add_argument("--hop",type=int,default=2048); a.add_argument("--margin",type=int,default=96); a.add_argument("--device",default="cuda")
     args=p.parse_args()
-    if args.cmd=="split": split(args.source,args.out,args.seed,args.holdout)
+    if args.cmd=="split": split(args.source,args.out,args.seed,args.holdout,args.group_fingerprints,args.fingerprint_seconds)
     else: prepare(args)
 
 

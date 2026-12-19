@@ -29,13 +29,14 @@
 <path d="M254 192 H302" class="arr"/>
 <rect x="306" y="148" width="296" height="95" rx="12" class="plan"/>
 <text x="322" y="175" class="heading">Behavior extraction</text>
-<text x="322" y="199" class="body">Frozen BEATs + 40 stereo features</text>
-<text x="322" y="221" class="rate">2 s events / 0.5 Hz</text>
+<text x="322" y="199" class="body">BEATs + stereo + codec texture</text>
+<text x="322" y="221" class="rate">2 s events / up to 120 features</text>
 <path d="M254 239 H277 V309 H302" class="arr"/>
 <rect x="306" y="258" width="296" height="100" rx="12" class="audio"/>
 <text x="322" y="286" class="heading">Custom RAVE v2.4</text>
 <text x="322" y="310" class="body">Train stereo codec from scratch</text>
 <text x="322" y="334" class="rate">Full acoustic latents • 23.44 Hz*</text>
+<path d="M454 258 V243" class="ga"/>
 <path d="M602 193 H649" class="ba"/>
 <rect x="654" y="148" width="486" height="95" rx="12" class="plan"/>
 <text x="670" y="175" class="heading">Learn the artist’s behavioral playbook</text>

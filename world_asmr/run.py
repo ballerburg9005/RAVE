@@ -6,12 +6,13 @@ import math
 import random
 import signal
 import time
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import torch
 from .data import SR,EVENT,MACRO,Codec,sha,json_write
-from .model import Flow,flow_loss,pool,sample
+from .model import Flow,flow_loss,pool,sample,condition_diagnostic
 
 MAX_EVENTS=1800  # 60 minutes at 0.5Hz
 WINDOW=512       # 21.85 s at 48k/2048
@@ -56,7 +57,7 @@ class Corpus:
             self.data.append((p,z))
         self.weights=[len(p)**.5 for p,z in self.data]
 
-    def item(self,kind,rng):
+    def item(self,kind,rng,full_session=False):
         p,z=rng.choices(self.data,weights=self.weights,k=1)[0]
         # Random macro-aligned crop, long enough to span the full session when possible.
         maxoff=max(0,(len(p)-MAX_EVENTS)//MACRO)
@@ -64,7 +65,7 @@ class Corpus:
         length=min(MAX_EVENTS,len(p)-off)
         # Most training examples retain the complete session. Some aligned crops
         # teach shorter lengths and prevent dependence on the original boundary.
-        if kind!="render" and length>=128 and rng.random()<.25:
+        if not full_session and kind!="render" and length>=128 and rng.random()<.25:
             length=rng.randint(8,max(8,length//MACRO))*MACRO
             off+=rng.randint(0,max(0,(min(MAX_EVENTS,len(p)-off)-length)//MACRO))*MACRO
         plan=torch.from_numpy(np.array(p[off:off+length],dtype=np.float32))
@@ -99,8 +100,8 @@ class Corpus:
             known[:start]=True;known[start+gap:]=True
         return x,c,m,pos,mp,known
 
-    def batch(self,kind,batch,rng,device):
-        rows=[self.item(kind,rng) for _ in range(batch)]
+    def batch(self,kind,batch,rng,device,full_session=False):
+        rows=[self.item(kind,rng,full_session) for _ in range(batch)]
         def pad(which):
             return torch.nn.utils.rnn.pad_sequence([r[which] for r in rows],batch_first=True).to(device)
         x,c,m,pos,mp,known=(pad(i) for i in range(6))
@@ -124,6 +125,7 @@ def get_model(path,device,dataset_hash,kind):
 
 def train(args):
     global STOP
+    STOP=False
     if not 0<args.hours<=168: raise ValueError("Training budget must be 0..168 cumulative hours")
     device=torch.device(args.device)
     if device.type=="cuda" and not torch.cuda.is_bf16_supported(): raise RuntimeError("Need BF16-capable CUDA GPU")
@@ -167,12 +169,20 @@ def train(args):
             with torch.no_grad(),torch.random.fork_rng(devices=[device.index or 0] if device.type=="cuda" else []):
                 torch.manual_seed(505)
                 vrng=random.Random(505)
-                vl=[]
+                vl=[];diags=[]
                 for _ in range(4):
                     vb=val.batch(args.kind,1,vrng,device)
                     with torch.autocast(device_type=device.type,dtype=torch.bfloat16,enabled=device.type=="cuda"):
                         vl.append(float(flow_loss(ema,vb,guide_noise=0)))
-                print(json.dumps(dict(step=step,heldout_flow_mse=sum(vl)/len(vl))),flush=True)
+                        if args.kind=="render":
+                            diag=condition_diagnostic(ema,vb,ds.d.get("texture",{}).get("dim",0))
+                            if diag: diags.append(diag)
+                report=dict(step=step,heldout_flow_mse=sum(vl)/len(vl))
+                if diags:
+                    for key in ("local_advantage","texture_advantage"):
+                        v=[q[key] for q in diags if q[key] is not None]
+                        if v: report["heldout_"+key]=sum(v)/len(v)
+                print(json.dumps(report),flush=True)
             save()
     save()
 
@@ -216,9 +226,9 @@ def generate(args):
     if sha(args.codec)!=d["spec"]["codec"]: raise ValueError("Codec doesn't match cached acoustic coordinates")
     codec=Codec(args.codec,args.device,d["spec"]["hop"],d["spec"]["margin"])
     torch.manual_seed(args.seed);torch.set_float32_matmul_precision("high")
-    anchor_id=None;anchor_offset=None
+    anchor_id=None;anchor_offset=None;anchor_group=None
     out=Path(args.out);out.parent.mkdir(parents=True,exist_ok=True)
-    if out.exists() or out.with_suffix(".plan.npy").exists(): raise ValueError("Refusing to overwrite")
+    if any(p.exists() for p in (out,out.with_suffix(".plan.npy"),out.with_suffix(".meta.json"))): raise ValueError("Refusing to overwrite")
     if args.oracle or args.reconstruct:
         sid=args.oracle or args.reconstruct
         matches=[r for r in d["records"] if r["id"]==sid and r["split"]=="val"]
@@ -266,21 +276,39 @@ def generate(args):
         # Bounded reranking; random exploration rather than optimizer exploiting reward.
         if reward is not None and random.Random(args.seed).random()<.15: _,plan,macro,anchor_id,anchor_offset=candidates[0]
         else: _,plan,macro,anchor_id,anchor_offset=max(candidates,key=lambda c:c[0])
+        if anchor_id is not None:
+            anchor_group=next(r.get("group",r["id"]) for r in d["records"] if r["id"]==anchor_id)
         print("candidate reward scores", [round(c[0],4) for c in candidates])
         del mnet,enet,candidates
     if args.reconstruct:
         z=np.load(root/f"{sid}.z.npy",mmap_mode="r")[:frames]
+        normalized=(z-stats["z_mean"])/stats["z_std"] if "texture" in d else None
     else:
         if not args.renderer: raise ValueError("Provide --renderer")
         net=get_model(args.renderer,device,dh,"render")
-        z=render(net,plan,macro,frames,codec.hop,args.steps,device)
-        z=z*stats["z_std"]+stats["z_mean"]
+        normalized=render(net,plan,macro,frames,codec.hop,args.steps,device)
+        z=normalized*stats["z_std"]+stats["z_mean"]
         del net
-    codec.decode_to(z,out,samples=samples)
-    np.save(out.with_suffix(".plan.npy"),plan.cpu().numpy())
-    json_write(out.with_suffix(".meta.json"),dict(dataset=dh,codec=d["spec"]["codec"],seed=args.seed,seconds=samples/SR,
-               oracle=args.oracle,reconstruct=args.reconstruct,anchor_source=anchor_id,anchor_start_event=anchor_offset,variation=args.variation if anchor_id else 1.,macro=sha(args.macro) if args.macro else None,event=sha(args.event) if args.event else None,
-               renderer=sha(args.renderer) if args.renderer else None,reward=sha(args.reward) if args.reward else None))
+    plan_np=plan.cpu().numpy()
+    texture_report=None
+    if "texture" in d:
+        from .texture import guide_metrics
+        texture_report=guide_metrics(normalized,plan_np,codec.hop,stats,samples)
+        print("texture guide",json.dumps(texture_report),flush=True)
+    # Stage the complete audio, plan and provenance before exposing output.
+    # Audio is moved last, so an interrupted decode cannot look complete.
+    with tempfile.TemporaryDirectory(prefix=".render-",dir=out.parent) as td:
+        staged=Path(td)/out.name
+        codec.decode_to(z,staged,samples=samples)
+        np.save(staged.with_suffix(".plan.npy"),plan_np)
+        json_write(staged.with_suffix(".meta.json"),dict(dataset=dh,codec=d["spec"]["codec"],seed=args.seed,seconds=samples/SR,
+                   oracle=args.oracle,reconstruct=args.reconstruct,anchor_source=anchor_id,anchor_group=anchor_group,anchor_start_event=anchor_offset,variation=args.variation if anchor_id else 1.,macro=sha(args.macro) if args.macro else None,event=sha(args.event) if args.event else None,
+                   renderer=sha(args.renderer) if args.renderer else None,reward=sha(args.reward) if args.reward else None,
+                   texture_guide=texture_report))
+        if any(p.exists() for p in (out,out.with_suffix(".plan.npy"),out.with_suffix(".meta.json"))): raise FileExistsError("Output appeared while rendering")
+        staged.with_suffix(".plan.npy").rename(out.with_suffix(".plan.npy"))
+        staged.with_suffix(".meta.json").rename(out.with_suffix(".meta.json"))
+        staged.rename(out)
 
 
 def main():

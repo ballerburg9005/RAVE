@@ -16,7 +16,7 @@ from scipy.io.wavfile import write
 import torch
 from torch import nn
 
-from . import data, run, feedback, audit
+from . import data, run, feedback, audit, texture
 
 
 class MockCodec(nn.Module):
@@ -82,6 +82,22 @@ def main():
         d=json.loads((cache/"dataset.json").read_text())
         assert len(d["records"])==4
         assert d["latent_dim"]==2 and d["plan_dim"]==data.PHYS
+        old_hash=data.sha(cache/"dataset.json")
+        cache2=root/"cache_texture"
+        tdset=texture.upgrade(cache,cache2,dims=4)
+        assert data.sha(cache/"dataset.json")==old_hash
+        assert tdset["latent_dim"]==2 and tdset["plan_dim"]>data.PHYS
+        assert tdset["texture"]["dim"]<=4
+        # Both cached texture and projection are trained on training rows only;
+        # verify exact identity against held-out known latents without fitting to them.
+        v=next(r for r in tdset["records"] if r["split"]=="val")
+        st=dict(np.load(cache2/"stats.npz"))
+        z=np.load(cache2/f"{v['id']}.z.npy")
+        p=np.load(cache2/f"{v['id']}.plan.npy")
+        q=texture.guide_metrics((z-st["z_mean"])/st["z_std"],p,2048,st,v["samples"])
+        assert q["events"]==2 and q["aligned_mae"]<1e-5
+        # New plan dimensions require fresh planner/renderer checkpoints.
+        cache=cache2;d=tdset
         x=rng.normal(0,.01,(data.SR*3,2)).astype(np.float32)
         teacher=lambda z: np.stack([z.mean(1),z.std(1),z.max(1)],axis=1)
         feat=data.event_features(x,teacher)
@@ -100,6 +116,7 @@ def main():
         sid=next(r["id"] for r in d["records"] if r["split"]=="val")
         g=SimpleNamespace(cache=cache,codec=codec,out=root/"gen.wav",macro=ck["macro"],event=ck["event"],renderer=ck["render"],oracle=None,reconstruct=None,reward=None,seconds=3.,variation=.55,allow_longer_than_training=False,steps=2,plan_steps=2,candidates=1,seed=12,device="cpu")
         run.generate(g);assert g.out.stat().st_size>10000
+        gm=json.loads(g.out.with_suffix(".meta.json").read_text());assert gm["texture_guide"]["events"]==1
         g.out=root/"recon.wav";g.reconstruct=sid;run.generate(g);audit.audit(cache,g.out)
         g.reconstruct=None;g.oracle=sid;g.out=root/"oracle.wav";run.generate(g)
         assert g.out.exists()
@@ -125,15 +142,19 @@ def main():
         reward=root/"reward.npz";feedback.fit(logs,reward)
         assert 0<=feedback.score_plan(pl,feedback.load_reward(reward,"test"))<=1
         # Full-size shape test: no claim of GPU throughput or trained quality.
-        d2=dict(plan_dim=88,latent_dim=128);dev=torch.device("cpu")
+        d2=dict(plan_dim=120,latent_dim=128);dev=torch.device("cpu")
         mnet=Flow(**run.cfg("macro",d2)).eval()
         enet=Flow(**run.cfg("event",d2)).eval()
         rnet=Flow(**run.cfg("render",d2)).eval()
-        plan,macro=run.plan_generate(mnet,enet,1800,dev,1,torch.randn(1800,88),.55)
-        assert plan.shape==(1800,88) and macro.shape==(225,264)
+        plan,macro=run.plan_generate(mnet,enet,1800,dev,1,torch.randn(1800,120),.55)
+        assert plan.shape==(1800,120) and macro.shape==(225,360)
         assert run.render(rnet,plan,macro,544,2048,1,dev).shape==(544,128)
         listener_smoke(root)
-        print("PASS: split, dedup, stereo cache, all three train steps, resume, generation, reconstruction, oracle, overlap, grouped reward, listener HTTP, full session shapes")
+        from .preflight import profile,verify_report
+        pf=profile(cache,codec,"cpu",1,1,1)
+        assert pf["stages"]["render"]["batch"]==1 and pf["plan_dim"]==d["plan_dim"]
+        verify_report(pf,cache,codec,"cpu",1)
+        print("PASS: split, dedup, stereo cache, all three train steps, resume, generation, reconstruction, oracle, overlap, grouped reward, listener HTTP, texture upgrade, hardware preflight, full session shapes")
         print("Mock codec and synthetic audio only: no ASMR quality claim.")
 
 

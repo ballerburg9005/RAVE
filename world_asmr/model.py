@@ -66,14 +66,19 @@ class Flow(nn.Module):
         return self.y(h)
 
 
-def flow_loss(net,b,guide_noise=.05):
+def flow_loss(net,b,guide_noise=.05,*,fixed_t=None,fixed_eps=None):
     x,cond,mem,valid,mvalid,positions,mp,known=b
-    if cond.shape[-1]:
+    if guide_noise and cond.shape[-1]:
         cond=cond+torch.randn_like(cond)*guide_noise
-    if mem.shape[-1]:
+    if guide_noise and mem.shape[-1]:
         mem=mem+torch.randn_like(mem)*guide_noise
-    t=torch.rand(len(x),device=x.device)
-    eps=torch.randn_like(x)
+        # Whole-condition drift during training, not just independent white noise.
+        # Small event/channel offsets imitate generated plan imperfections.
+        if net.local:
+            noise=torch.randn((len(cond),1,cond.shape[-1]),device=cond.device)*guide_noise
+            cond=cond+noise
+    t=torch.rand(len(x),device=x.device) if fixed_t is None else fixed_t
+    eps=torch.randn_like(x) if fixed_eps is None else fixed_eps
     mix=(1-t[:,None,None])*x+t[:,None,None]*eps
     mix=torch.where(known[...,None],x,mix)
     pred=net(mix,t,known,cond,mem,valid,mvalid,positions,mp)
@@ -89,6 +94,43 @@ def flow_loss(net,b,guide_noise=.05):
                 diff=residual[:,lag:]-residual[:,:-lag]
                 loss=loss+w*(diff.square()*pair).sum()/((pair.sum()*x.shape[-1]).clamp_min(1))
     return loss
+
+
+@torch.no_grad()
+def condition_diagnostic(net,b,texture_dim=0):
+    """Paired held-out conditional ablation at fixed time and noise.
+
+    Rotate local guide rows, leaving the whole-session memory and targets
+    unchanged; optionally rotate only texture dimensions. A positive
+    difference means the aligned guide helped predict the exact same flow.
+    """
+    x,cond,mem,valid,mvalid,positions,mp,known=b
+    if not cond.shape[-1]: return None
+    t=torch.full((len(x),),.65,device=x.device)
+    eps=torch.randn_like(x)
+    base=flow_loss(net,b,guide_noise=0,fixed_t=t,fixed_eps=eps)
+    def shifted(k):
+        c=cond.clone()
+        changed=False
+        for i in range(len(c)):
+            n=int(valid[i].sum())
+            if n<2: continue
+            # Roll by half a window, so repeated rows within a 2s event
+            # cannot masquerade as genuinely different conditioning.
+            v=c[i,:n,-k:]
+            moved=torch.roll(v,max(1,n//2),dims=0)
+            changed=changed or bool((moved-v).abs().max()>1e-5)
+            c[i,:n,-k:]=moved
+        if not changed: return None
+        q=(x,c,mem,valid,mvalid,positions,mp,known)
+        return float(flow_loss(net,q,guide_noise=0,fixed_t=t,fixed_eps=eps))
+    whole=shifted(cond.shape[-1])
+    texture=shifted(texture_dim) if texture_dim else None
+    aligned=float(base)
+    return dict(aligned=aligned,shifted_local=whole,
+                local_advantage=None if whole is None else whole-aligned,
+                shifted_texture=texture,
+                texture_advantage=None if texture is None else texture-aligned)
 
 
 @torch.inference_mode()

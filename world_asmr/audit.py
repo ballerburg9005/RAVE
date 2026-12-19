@@ -89,6 +89,7 @@ def audit(root,audio):
     # Decode only generated output and held-out source when paired.
     q,peak=pcm_features(audio)
     report={"audio":str(audio),"peak_float":peak,"duration_seconds":meta["seconds"],"note":"Descriptors only; listen to original, reconstruction and generation on headphones."}
+    if meta.get("texture_guide") is not None: report["texture_guide"]=meta["texture_guide"]
     sid=meta.get("reconstruct") or meta.get("oracle")
     if sid:
         source=next(r for r in d["records"] if r["id"]==sid and r["split"]=="val")
