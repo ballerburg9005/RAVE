@@ -1,7 +1,13 @@
 """CPU integration test with a deliberately simple mock codec (NOT an ASMR model)."""
-import argparse
 import json
 import tempfile
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +31,37 @@ class MockCodec(nn.Module):
         return 0
     def forward(self,x):
         return self.decode_full(self.encode_full(x))
+
+
+def listener_smoke(root):
+    audio=root/"http-mock.wav";audio.write_bytes(b"0000000000000000")
+    np.save(audio.with_suffix(".plan.npy"),np.zeros((60,4),np.float32))
+    audio.with_suffix(".meta.json").write_text(json.dumps(dict(dataset="test",seconds=120,anchor_source="source-a")))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1",0));port=s.getsockname()[1]
+    logs=root/"http-logs"
+    proc=subprocess.Popen([sys.executable,"-m","world_asmr.feedback","listen",str(audio),"--logs",str(logs),"--port",str(port)])
+    try:
+        url=f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                page=urllib.request.urlopen(url,timeout=1).read().decode();break
+            except OSError: time.sleep(.1)
+        else: raise RuntimeError("Listener failed to start")
+        token=re.search(r"'X-Session-Token':'([0-9a-f]+)'",page)[1]
+        req=urllib.request.Request(url+"/audio",headers={"Range":"bytes=2-5"})
+        with urllib.request.urlopen(req) as r:
+            assert r.status==206 and r.read()==b"0000"
+        def mark(heard):
+            req=urllib.request.Request(url+"/mark",data=json.dumps(dict(label="tingle",seconds=80,receptive="receptive",heard=heard,rate=1)).encode(),headers={"Content-Type":"application/json","X-Session-Token":token})
+            try: return urllib.request.urlopen(req).status
+            except urllib.error.HTTPError as e: return e.code
+        assert mark(20)==400 and mark(75)==204
+        rows=list(logs.glob("*.jsonl"));assert len(rows)==1
+        row=json.loads(rows[0].read_text())
+        assert row["anchor_source"]=="source-a" and row["heard"]==75
+    finally:
+        proc.terminate();proc.wait(timeout=5)
 
 
 def main():
@@ -87,7 +124,16 @@ def main():
             (logs/f"{gidx}.jsonl").write_text("\n".join(json.dumps(r) for r in rows)+"\n")
         reward=root/"reward.npz";feedback.fit(logs,reward)
         assert 0<=feedback.score_plan(pl,feedback.load_reward(reward,"test"))<=1
-        print("PASS: split, dedup, stereo cache, all three train steps, resume, generation, reconstruction, oracle, overlap, reward math")
+        # Full-size shape test: no claim of GPU throughput or trained quality.
+        d2=dict(plan_dim=88,latent_dim=128);dev=torch.device("cpu")
+        mnet=Flow(**run.cfg("macro",d2)).eval()
+        enet=Flow(**run.cfg("event",d2)).eval()
+        rnet=Flow(**run.cfg("render",d2)).eval()
+        plan,macro=run.plan_generate(mnet,enet,1800,dev,1,torch.randn(1800,88),.55)
+        assert plan.shape==(1800,88) and macro.shape==(225,264)
+        assert run.render(rnet,plan,macro,544,2048,1,dev).shape==(544,128)
+        listener_smoke(root)
+        print("PASS: split, dedup, stereo cache, all three train steps, resume, generation, reconstruction, oracle, overlap, grouped reward, listener HTTP, full session shapes")
         print("Mock codec and synthetic audio only: no ASMR quality claim.")
 
 
