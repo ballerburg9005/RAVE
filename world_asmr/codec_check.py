@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 import numpy as np
 from .data import Codec, SR, sha
-from .audit import pcm_features
+from .audit import pcm_features,phase_metrics
 
 
 def main():
@@ -34,7 +34,7 @@ def main():
         coordinates_per_second=codec.dim*SR/codec.hop,original_peak=p0,reconstruction_peak=p1,
         median_ear_rms_abs_error_db=(np.median(np.abs(delta[:,:2]),0)*20/np.log(10)).tolist(),
         median_interaural_correlation_abs_error=float(np.median(np.abs(delta[:,4]))),
-        median_freq_band_abs_error_db=(np.median(np.abs(delta[:,12:20]),0)*10/np.log(10)).tolist()),indent=2))
+        median_freq_band_abs_error_db=(np.median(np.abs(delta[:,12:20]),0)*10/np.log(10)).tolist(),paired_binaural_phase=phase_metrics(orig,rec)),indent=2))
     print("HEADPHONE GATE: if reconstruction lacks texture, binaural motion or quiet details, STOP before prepare/training.")
 
 
