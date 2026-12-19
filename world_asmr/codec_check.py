@@ -27,11 +27,16 @@ def main():
         raw=Path(td)/"pcm"
         subprocess.run(["ffmpeg","-v","error","-i",str(orig),"-f","f32le",str(raw)],check=True)
         x=np.memmap(raw,dtype="<f4",mode="r").reshape(-1,2)
-        z=codec.encode(x);codec.decode_to(z,rec,samples=len(x))
+        z=codec.encode(x)
+        # Same PCM, different chunk boundaries. Large differences mean overlap
+        # assumptions need attention; exclude the output quantization entirely.
+        alt=codec.encode(x,block=384)
+        rel=float(np.sqrt(np.mean((z-alt)**2))/(np.sqrt(np.mean(z*z))+1e-8))
+        codec.decode_to(z,rec,samples=len(x))
     f0,p0=pcm_features(orig);f1,p1=pcm_features(rec)
     delta=f1-f0
     print(json.dumps(dict(codec=sha(a.codec),source=r["id"],latent_dim=codec.dim,frames_per_second=SR/codec.hop,margin_frames=codec.margin,
-        coordinates_per_second=codec.dim*SR/codec.hop,original_peak=p0,reconstruction_peak=p1,
+        coordinates_per_second=codec.dim*SR/codec.hop,chunk_boundary_latent_relative_rms=rel,original_peak=p0,reconstruction_peak=p1,
         median_ear_rms_abs_error_db=(np.median(np.abs(delta[:,:2]),0)*20/np.log(10)).tolist(),
         median_interaural_correlation_abs_error=float(np.median(np.abs(delta[:,4]))),
         median_freq_band_abs_error_db=(np.median(np.abs(delta[:,12:20]),0)*10/np.log(10)).tolist(),paired_binaural_phase=phase_metrics(orig,rec)),indent=2))
