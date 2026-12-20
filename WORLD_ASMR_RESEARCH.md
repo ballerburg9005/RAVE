@@ -62,3 +62,8 @@ Concrete code review: run.py plan_generate samples a macro mc then event plan q;
 ## Priorities / compute
 
 P0: no retraining — codec gate, macro consistency / ablation diagnostics, audio novelty gate and independent texture comparison. P1: CPU feature extraction / modest personal reward model with actual WAV and sub-second lag, plus two-stage bounded sampling. P2: only after actual evidence of wrong conditional behavior, duration priors or renderer macro-consistency change; optional training loss changes only if a specific codec failure is demonstrated. Keep 120h custom codec + 12h planner + 168h renderer (including preview) + 36h preflight/cache/evaluation/reserve. Offline extraction, storage, listening and inference time still count; reduce renderer hours rather than exceed 14 days. No guarantee of GPU throughput or quality until the real run and headphone checks.
+
+
+## 2026-12-20 — Owner specification supersedes reward priority
+
+The short-timescale waveform reward proposed above is useful as an auxiliary tingle predictor only. The owner's canonical [initiation–maintenance account](RESEARCH.md) requires modeling optional priming, ordered related action sequences, stalled partial sequences, receptive-state onset and long sparse maintenance separately from intermittent tingles. See [WORLD_ASMR_OVERVIEW.md](WORLD_ASMR_OVERVIEW.md) for the revised priorities, legacy state-logging reuse, proposed duration/hazard model, stronger native signed-transient fidelity gate, and external research in context. No new training or implementation is implied.

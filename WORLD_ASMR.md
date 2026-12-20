@@ -2,7 +2,7 @@
 
 **Independent implementation.** The failed higher-rate custom codec is not used. This is a research-informed engineering prototype, not evidence of achieved ASMR quality or a claim of AGI. The intent is exceptionally high resemblance to authorized training recordings, with new sessions rather than copied audio. Train on recordings you have permission to use; do not pass synthesized material off as the real artist's performance.
 
-[Architecture diagram](WORLD_ASMR.svg)
+[Architecture diagram](WORLD_ASMR.svg) · [Owner-led consolidated specification and research](WORLD_ASMR_OVERVIEW.md) · [Research memo](WORLD_ASMR_RESEARCH.md)
 
 ## Why this instead of a new codec?
 
@@ -104,3 +104,6 @@ An unvalidated model should not be used for reranking. Keep a fraction of unrank
 ## Research update (2026-12-19)
 
 [SoundStorm](https://arxiv.org/abs/2305.09636) and [NaturalSpeech 3](https://arxiv.org/abs/2403.03100) provide useful precedents for factorizing acoustic generation, but neither validates ASMR: the latter explicitly decomposes speech into content, prosody, timbre and acoustic detail. WORLD-ASMR instead uses its artist-trained raw continuous codec plus an ultra-low-rate texture summary. Hypothesis: the summary resolves texture ambiguity while preserving the stereo decoder's learned fidelity. Test aligned-vs-shifted conditioning and held-out reconstruction before interpreting any metric as progress. The original [RAVE full-latent interface](https://acids-rave.readthedocs.io/en/latest/reference/scripted_model/) was tested against the archived implementation rather than relying on a package-name assumption.
+
+
+**2026-12-20 design clarification:** [RESEARCH.md §1](RESEARCH.md#1-objective-a-receptive-state-not-a-collection-of-triggers) is the authoritative owner hypothesis for personal ASMR efficacy. The current plan-only reward is a baseline, not the full initiation–maintenance model. See the [consolidated overview](WORLD_ASMR_OVERVIEW.md) for proposed separate receptive-state transition modeling, legacy listener reuse, ordered event analysis and stronger signed microtransient gate. No implementation change is implied by this note.
